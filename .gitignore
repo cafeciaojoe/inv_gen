@@ -1,15 +1,23 @@
 # The design brief and working notes stay local.
 /resources/
 
-# Real invoicing data, if the script is ever run inside the repo. It holds bank
+# Real bookkeeping data, if the script is ever run inside the repo. It holds bank
 # details and client finances. The tracked copies in tests/fixtures/ are fake.
 /config.txt
 /clients.txt
 /rates.txt
 /timesheet.txt
+/expenses.txt
 /ledger.csv
+/invoices_ledger.csv
+/expenses_ledger.csv
+/.invoices_ledger.csv.committed
+/.expenses_ledger.csv.committed
 /summary.csv
 /invoices/
+/Invoices/
+/Expenses/
+/BAS/
 
 # Local tooling
 .claude/settings.local.json

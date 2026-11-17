@@ -1,18 +1,19 @@
 """Typing commit: final PDFs, the ledger append, summary.csv, and every way it can fail."""
 
 import csv
+import shutil
 
 import pytest
 
-import make_invoices
-from conftest import TODAY
-from make_invoices import EXIT_COMMITTED, EXIT_REFUSED, run
+import bookkeeping
+from conftest import FIXTURES, TODAY
+from bookkeeping import EXIT_COMMITTED, EXIT_REFUSED, run
 
 NUMBERS = [f"INV-000{n}" for n in range(1, 8)]
 PDFS = {
-    "invoices/2026-09": ["INV-0001.pdf", "INV-0002.pdf"],
-    "invoices/2026-11": ["INV-0003.pdf", "INV-0004.pdf", "INV-0005.pdf", "INV-0006.pdf"],
-    "invoices/2026-12": ["INV-0007.pdf"],
+    "Invoices/2026-09": ["INV-0001.pdf", "INV-0002.pdf"],
+    "Invoices/2026-11": ["INV-0003.pdf", "INV-0004.pdf", "INV-0005.pdf", "INV-0006.pdf"],
+    "Invoices/2026-12": ["INV-0007.pdf"],
 }
 
 
@@ -30,15 +31,15 @@ def commit_run(folder, answer="commit", today=TODAY, during_prompt=None, preview
 
 
 def ledger(folder):
-    with open(folder.path / "invoices" / "ledger.csv", newline="") as f:
+    with open(folder.fy / "invoices_ledger.csv", newline="") as f:
         return list(csv.DictReader(f))
 
 
 def pdfs_on_disk(folder):
-    root = folder.path / "invoices"
+    root = folder.fy / "Invoices"
     if not root.exists():
         return {}
-    return {str(d.relative_to(folder.path)): sorted(p.name for p in d.iterdir())
+    return {str(d.relative_to(folder.fy)): sorted(p.name for p in d.iterdir())
             for d in sorted(root.iterdir()) if d.is_dir()}
 
 
@@ -48,14 +49,14 @@ def pdfs_on_disk(folder):
 def test_commit_writes_final_pdfs_by_work_month(folder):
     assert commit_run(folder) == EXIT_COMMITTED
     assert pdfs_on_disk(folder) == PDFS
-    pdf = (folder.path / "invoices/2026-11/INV-0003.pdf").read_bytes()
+    pdf = (folder.fy / "Invoices/2026-11/INV-0003.pdf").read_bytes()
     assert pdf.startswith(b"%PDF")
 
 
 def test_final_pdfs_are_rerendered_without_the_draft_flag(folder, monkeypatch):
     flags = []
-    real = make_invoices.render_pdf
-    monkeypatch.setattr(make_invoices, "render_pdf",
+    real = bookkeeping.render_pdf
+    monkeypatch.setattr(bookkeeping, "render_pdf",
                         lambda *a, **kw: flags.append(kw.get("draft", a[-1])) or real(*a, **kw))
     commit_run(folder)
     assert flags == [True] * 7 + [False] * 7
@@ -101,7 +102,7 @@ def test_fixed_price_hours_are_kept_in_the_ledger(folder):
 
 
 def test_gst_columns_once_registered(folder):
-    folder.edit("config.txt", "gst_registered = false", "gst_registered = true")
+    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
     commit_run(folder)
     rows = [r for r in ledger(folder) if r["row_type"] == "charge"]
     dom = [r for r in rows if r["invoice_no"] == "INV-0003"]
@@ -113,139 +114,150 @@ def test_gst_columns_once_registered(folder):
 
 def test_summary_csv(folder):
     # Tax at 30% and super at 10% of each invoice total, from the fixture
-    # config. Not registered for GST, so the GST column is empty.
+    # config. Not registered for GST, so the GST column is empty. Nothing
+    # typed yet, so the PAID ON and SET ASIDE columns at the end are empty.
     commit_run(folder)
-    assert (folder.path / "invoices" / "summary.csv").read_text() == (
-        "month,client,invoice,invoiced,paid on,hours,hourly,daily,week rate,fixed price,"
-        "invoice total,GST,tax set aside,super,set aside,salary\n"
-        "2026-09,Bluegum Theatre Company,INV-0001,2027-01,,3.25,390.00,,,,390.00,,117.00,39.00,,234.00\n"
-        "2026-09,Tidewater Labs,INV-0002,2027-01,,9.25,112.50,600.00,,,712.50,,213.75,71.25,,427.50\n"
-        "2026-09,Total,,,,12.5,502.50,600.00,,,1102.50,,330.75,110.25,,661.50\n"
+    assert (folder.fy / "summary.csv").read_text() == (
+        "month,client,invoice,invoiced,hours,hourly,daily,week rate,fixed price,"
+        "invoice total,GST,tax set aside,super,salary,PAID ON,SET ASIDE\n"
+        "2026-09,Bluegum Theatre Company,INV-0001,2027-01,3.25,390.00,,,,390.00,,117.00,39.00,234.00,,\n"
+        "2026-09,Tidewater Labs,INV-0002,2027-01,9.25,112.50,600.00,,,712.50,,213.75,71.25,427.50,,\n"
+        "2026-09,Total,,,12.5,502.50,600.00,,,1102.50,,330.75,110.25,661.50,,\n"
         "\n"
-        "2026-11,Bluegum Theatre Company,INV-0003,2027-01,,94.75,1050.00,800.00,6000.00,,7850.00,,2355.00,785.00,,4710.00\n"
-        "2026-11,Fjordlight AB,INV-0004,2027-01,,12.75,570.00,800.00,,,1370.00,,411.00,137.00,,822.00\n"
-        "2026-11,Northside Makers Trust,INV-0005,2027-01,,14.5,300.00,,,1500.00,1800.00,,540.00,180.00,,1080.00\n"
-        "2026-11,Tidewater Labs,INV-0006,2027-01,,2,180.00,,,,180.00,,54.00,18.00,,108.00\n"
-        "2026-11,Total,,,,124,2100.00,1600.00,6000.00,1500.00,11200.00,,3360.00,1120.00,,6720.00\n"
+        "2026-11,Bluegum Theatre Company,INV-0003,2027-01,94.75,1050.00,800.00,6000.00,,7850.00,,2355.00,785.00,4710.00,,\n"
+        "2026-11,Fjordlight AB,INV-0004,2027-01,12.75,570.00,800.00,,,1370.00,,411.00,137.00,822.00,,\n"
+        "2026-11,Northside Makers Trust,INV-0005,2027-01,14.5,300.00,,,1500.00,1800.00,,540.00,180.00,1080.00,,\n"
+        "2026-11,Tidewater Labs,INV-0006,2027-01,2,180.00,,,,180.00,,54.00,18.00,108.00,,\n"
+        "2026-11,Total,,,124,2100.00,1600.00,6000.00,1500.00,11200.00,,3360.00,1120.00,6720.00,,\n"
         "\n"
-        "2026-12,Northside Makers Trust,INV-0007,2027-01,,11.25,,,,2000.00,2000.00,,600.00,200.00,,1200.00\n"
-        "2026-12,Total,,,,11.25,,,,2000.00,2000.00,,600.00,200.00,,1200.00\n"
+        "2026-12,Northside Makers Trust,INV-0007,2027-01,11.25,,,,2000.00,2000.00,,600.00,200.00,1200.00,,\n"
+        "2026-12,Total,,,11.25,,,,2000.00,2000.00,,600.00,200.00,1200.00,,\n"
         "\n"
-        "Financial year 2026\u201327 to date,,,,,147.75,2602.50,2200.00,6000.00,3500.00,14302.50,,"
-        "4290.75,1430.25,,8581.50\n"
-        "Rolling 12 months to 2027-01-11 (GST turnover),,,,,,,,,,14302.50,,,,,\n"
+        "Financial year 2026\u201327 to date,,,,147.75,2602.50,2200.00,6000.00,3500.00,14302.50,,"
+        "4290.75,1430.25,8581.50,,\n"
     )
 
 
 def summary_table(folder) -> list[dict[str, str]]:
     """summary.csv as rows keyed by header, for checking one column at a time."""
-    with open(folder.path / "invoices" / "summary.csv", newline="") as f:
+    with open(folder.fy / "summary.csv", newline="") as f:
         return list(csv.DictReader(f))
 
 
 def test_financial_year_leaves_out_last_years_months(folder):
-    # An opening invoice for June 2026 is last financial year, but still within
-    # the rolling 12 months that count toward GST.
-    folder.append("invoices/ledger.csv",
+    # An opening invoice for June 2026 is listed, but it's last financial year.
+    folder.append("../invoices_ledger.csv",
                   "charge,INV-000,2026-06-30,Bluegum Theatre Company,,,,,,,Opening invoice,"
                   "fixed,1,1000.00,1000.00,AUD,1,2026-06-30,,1000.00,base,unregistered,,2026-06\n")
     commit_run(folder)
     rows = summary_table(folder)
     assert (rows[0]["month"], rows[0]["invoice"], rows[0]["invoice total"]) == (
         "2026-06", "INV-000", "1000.00")
-    assert rows[-2]["month"].startswith("Financial year") and rows[-2]["invoice total"] == "14302.50"
-    assert rows[-1]["month"].startswith("Rolling 12 months") and rows[-1]["invoice total"] == "15302.50"
+    assert rows[-1]["month"].startswith("Financial year") and rows[-1]["invoice total"] == "14302.50"
 
 
-def test_invoices_summary_and_ledger_go_to_the_configured_folder(folder, tmp_path, capsys):
-    target = tmp_path / "FY26-27" / "Invoices"
-    target.mkdir(parents=True)
-    (folder.path / "invoices" / "ledger.csv").rename(target / "ledger.csv")
-    (folder.path / "invoices").rmdir()
-    folder.edit("config.txt", "[invoicing]\n", f'[paths]\ninvoices = "{target}"\n\n[invoicing]\n')
+def test_everything_goes_in_the_year_folder(folder, capsys):
     assert commit_run(folder) == EXIT_COMMITTED
     out = capsys.readouterr().out
     # The preview says where they will go, before commit is typed.
-    assert (f"\n\nOn commit, invoices, summary.csv and ledger.csv go to {target.resolve()}\n"
-            in out)
-    assert "No ledger.csv there yet" not in out
-    assert (target / "2026-11" / "INV-0003.pdf").exists()
-    assert (target / "summary.csv").read_text().startswith("month,client,")
-    assert len((target / "ledger.csv").read_text().splitlines()) > 40
-    assert not (folder.path / "invoices").exists()
+    assert (f"\n\nOn commit, invoices go to {folder.fy / 'Invoices'}, and invoices_ledger.csv "
+            f"and summary.csv to {folder.fy}\n") in out
+    assert "No invoices_ledger.csv there yet" not in out
+    assert (folder.fy / "Invoices" / "2026-11" / "INV-0003.pdf").exists()
+    assert (folder.fy / "summary.csv").read_text().startswith("month,client,")
+    assert len((folder.fy / "invoices_ledger.csv").read_text().splitlines()) > 40
 
 
-def test_a_ledger_left_beside_the_script_is_refused(folder):
-    (folder.path / "invoices" / "ledger.csv").rename(folder.path / "ledger.csv")
+@pytest.mark.parametrize("where", ["_Bookkeeping", "Invoices", "."])
+def test_a_ledger_from_the_old_layout_is_refused(folder, where):
+    old = folder.fy / where / "ledger.csv"
+    old.parent.mkdir(exist_ok=True)
+    (folder.fy / "invoices_ledger.csv").rename(old)
     _, errors = folder.load()
-    assert errors == [f"ledger.csv — there is one beside the script, but the ledger lives in "
-                      f"{folder.path / 'invoices'} now. Move it there."]
+    assert errors == [f"invoices_ledger.csv — found in {old.parent}. The ledger is now "
+                      f"invoices_ledger.csv in {folder.fy}: rename it and move it there."]
+
+
+def test_a_summary_left_in_invoices_is_refused(folder):
+    (folder.fy / "Invoices").mkdir()
+    (folder.fy / "Invoices" / "summary.csv").write_text("month,client,invoice\n")
+    _, errors = folder.load()
+    assert errors == [f"summary.csv — found in {folder.fy / 'Invoices'}. It now lives in "
+                      f"{folder.fy}: move it there."]
 
 
 def test_a_folder_with_no_ledger_yet_says_numbering_starts_again(folder, capsys):
-    (folder.path / "invoices" / "ledger.csv").unlink()
+    (folder.fy / "invoices_ledger.csv").unlink()
     commit_run(folder)
-    assert "  No ledger.csv there yet: numbering starts at INV-0001, and commit makes one.\n" \
-        in capsys.readouterr().out
+    assert ("  No invoices_ledger.csv there yet: numbering starts at INV-0001, and commit "
+            "makes one.\n") in capsys.readouterr().out
 
 
 def test_commit_prints_what_it_kept(folder, capsys):
     commit_run(folder)
     out = capsys.readouterr().out
-    assert "Committed 7 invoices:\n  invoices/2026-09/INV-0001.pdf\n" in out
-    assert out.endswith("invoices/ledger.csv: 40 rows added.\n"
-                        "invoices/summary.csv: replaced with the one in the preview.\n"
+    assert "Committed 7 invoices:\n  Invoices/2026-09/INV-0001.pdf\n" in out
+    assert out.endswith("invoices_ledger.csv: 40 rows added.\n"
+                        "summary.csv: replaced with the one in the preview.\n"
+                        "timesheet.txt: emptied down to its header.\n"
                         "rate cards/: 3 rate cards, dated today.\n")
 
 
 def test_committed_summary_is_the_one_in_the_preview(folder):
     preview = {}
     commit_run(folder, preview=preview)
-    assert preview["summary.csv"] == (folder.path / "invoices" / "summary.csv").read_bytes()
+    assert preview["summary.csv"] == (folder.fy / "summary.csv").read_bytes()
 
 
 def test_discarding_leaves_the_old_summary(folder):
     commit_run(folder)
-    before = (folder.path / "invoices" / "summary.csv").read_bytes()
+    before = (folder.fy / "summary.csv").read_bytes()
     header = (folder.path / "timesheet.txt").read_text().splitlines()[:2]
     (folder.path / "timesheet.txt").write_text("\n".join(header + [
         "| December 10, 2026 | 2 | Clock hands | Tide Clock |  |  |  |"]) + "\n")
     preview = {}
     commit_run(folder, answer="no", preview=preview)
     assert preview["summary.csv"] != before  # the preview showed the would-be summary
-    assert (folder.path / "invoices" / "summary.csv").read_bytes() == before
+    assert (folder.fy / "summary.csv").read_bytes() == before
 
 
 # ---- The ledger is append-only ----------------------------------------------
 
 
 def test_first_run_creates_the_ledger(folder):
-    (folder.path / "invoices" / "ledger.csv").unlink()
+    (folder.fy / "invoices_ledger.csv").unlink()
     commit_run(folder)
-    header = (folder.path / "invoices" / "ledger.csv").read_text().splitlines()[0]
-    assert header == ",".join(make_invoices.LEDGER_COLUMNS)
+    header = (folder.fy / "invoices_ledger.csv").read_text().splitlines()[0]
+    assert header == ",".join(bookkeeping.LEDGER_COLUMNS)
 
 
 def test_existing_rows_are_kept_byte_for_byte(folder):
     opening = ("work,INV-0003,2026-08-31,Bluegum Theatre Company,2026-08-20,2,Opening sketch,"
                "Stage Lantern,,PO BT-0001" + "," * 14)  # hand-entered, no final newline
-    folder.append("invoices/ledger.csv", opening)
-    before = (folder.path / "invoices" / "ledger.csv").read_bytes()
+    folder.append("../invoices_ledger.csv", opening)
+    before = (folder.fy / "invoices_ledger.csv").read_bytes()
     commit_run(folder)
-    after = (folder.path / "invoices" / "ledger.csv").read_bytes()
+    after = (folder.fy / "invoices_ledger.csv").read_bytes()
     assert after.startswith(before + b"\n")
-    assert pdfs_on_disk(folder)["invoices/2026-09"] == ["INV-0004.pdf", "INV-0005.pdf"]
+    assert pdfs_on_disk(folder)["Invoices/2026-09"] == ["INV-0004.pdf", "INV-0005.pdf"]
+
+
+def test_commit_empties_the_timesheet_down_to_its_header(folder):
+    header = (folder.path / "timesheet.txt").read_text().splitlines()[:2]
+    commit_run(folder)
+    assert (folder.path / "timesheet.txt").read_text().splitlines() == header
 
 
 def test_running_the_same_timesheet_again_is_refused(folder, capsys):
     commit_run(folder)
-    before = (folder.path / "invoices" / "ledger.csv").read_bytes()
+    shutil.copy(FIXTURES / "timesheet.txt", folder.path / "timesheet.txt")  # pasted again
+    before = (folder.fy / "invoices_ledger.csv").read_bytes()
     capsys.readouterr()
     assert commit_run(folder) == EXIT_REFUSED
     err = capsys.readouterr().err
     assert "this line may already be billed, on INV-0001" in err
     assert "was already billed, on INV-0003" in err  # the week tags too
-    assert (folder.path / "invoices" / "ledger.csv").read_bytes() == before
+    assert (folder.fy / "invoices_ledger.csv").read_bytes() == before
 
 
 def test_next_month_continues_the_numbering(folder):
@@ -254,31 +266,31 @@ def test_next_month_continues_the_numbering(folder):
     (folder.path / "timesheet.txt").write_text("\n".join(header + [
         "| December 10, 2026 | 2 | Clock hands | Tide Clock |  |  |  |"]) + "\n")
     assert commit_run(folder) == EXIT_COMMITTED
-    assert pdfs_on_disk(folder)["invoices/2026-12"] == ["INV-0007.pdf", "INV-0008.pdf"]
-    summary = (folder.path / "invoices" / "summary.csv").read_text()
-    assert "2026-12,Tidewater Labs,INV-0008,2027-01,,2,180.00,,,,180.00,,54.00,18.00,,108.00\n" in summary
+    assert pdfs_on_disk(folder)["Invoices/2026-12"] == ["INV-0007.pdf", "INV-0008.pdf"]
+    summary = (folder.fy / "summary.csv").read_text()
+    assert "2026-12,Tidewater Labs,INV-0008,2027-01,2,180.00,,,,180.00,,54.00,18.00,108.00,,\n" in summary
 
 
 # ---- Refused before anything is written -------------------------------------
 
 
 def test_existing_pdf_refuses_the_whole_commit(folder, capsys):
-    clash = folder.path / "invoices/2026-11/INV-0003.pdf"
+    clash = folder.fy / "Invoices/2026-11/INV-0003.pdf"
     clash.parent.mkdir(parents=True)
     clash.write_bytes(b"sent last week")
-    before = (folder.path / "invoices" / "ledger.csv").read_bytes()
+    before = (folder.fy / "invoices_ledger.csv").read_bytes()
     assert commit_run(folder) == EXIT_REFUSED
-    assert pdfs_on_disk(folder) == {"invoices/2026-11": ["INV-0003.pdf"]}
+    assert pdfs_on_disk(folder) == {"Invoices/2026-11": ["INV-0003.pdf"]}
     assert clash.read_bytes() == b"sent last week"
-    assert (folder.path / "invoices" / "ledger.csv").read_bytes() == before
+    assert (folder.fy / "invoices_ledger.csv").read_bytes() == before
     assert not (folder.path / "summary.csv").exists()
-    assert "invoices/2026-11/INV-0003.pdf — already exists" in capsys.readouterr().err
+    assert "Invoices/2026-11/INV-0003.pdf — already exists" in capsys.readouterr().err
 
 
 def test_ledger_edited_while_drafts_were_open(folder, capsys):
-    assert commit_run(folder, during_prompt=lambda: folder.append("invoices/ledger.csv", "\n")) == EXIT_REFUSED
+    assert commit_run(folder, during_prompt=lambda: folder.append("../invoices_ledger.csv", "\n")) == EXIT_REFUSED
     assert pdfs_on_disk(folder) == {}
-    assert "ledger.csv — changed while the drafts were open" in capsys.readouterr().err
+    assert "invoices_ledger.csv — changed while the drafts were open" in capsys.readouterr().err
 
 
 # ---- Failing partway --------------------------------------------------------
@@ -288,18 +300,20 @@ def test_ledger_edited_while_drafts_were_open(folder, capsys):
 def test_failure_before_the_ledger_is_replaced_removes_the_pdfs(folder, monkeypatch, failure):
     def fail(path, data):
         raise failure
-    monkeypatch.setattr(make_invoices, "replace_atomically", fail)
-    before = (folder.path / "invoices" / "ledger.csv").read_bytes()
+    monkeypatch.setattr(bookkeeping, "replace_atomically", fail)
+    before = (folder.fy / "invoices_ledger.csv").read_bytes()
     with pytest.raises(type(failure)):
         commit_run(folder)
-    # No PDFs, month folders, summary or staged files: only the ledger, as it was.
-    assert [p.name for p in (folder.path / "invoices").iterdir()] == ["ledger.csv"]
-    assert (folder.path / "invoices" / "ledger.csv").read_bytes() == before
+    # No PDFs, month folders, summary or staged files: the ledger, as it was.
+    assert not (folder.fy / "Invoices").exists()
+    assert sorted(p.name for p in folder.fy.iterdir()) == [
+        "Expenses", "_Bookkeeping", "invoices_ledger.csv"]
+    assert (folder.fy / "invoices_ledger.csv").read_bytes() == before
     assert not [p.name for p in folder.path.iterdir() if p.name.endswith(".tmp")]
 
 
 def test_a_summary_problem_stops_the_run_before_the_prompt(folder, monkeypatch):
-    monkeypatch.setattr(make_invoices, "summary_rows",
+    monkeypatch.setattr(bookkeeping, "summary_rows",
                         lambda *a: (_ for _ in ()).throw(ValueError("odd row")))
     before = {p.name: p.read_bytes() for p in folder.path.iterdir() if p.is_file()}
     asked = []
@@ -310,13 +324,13 @@ def test_a_summary_problem_stops_the_run_before_the_prompt(folder, monkeypatch):
 
 
 def test_the_last_rename_failing_keeps_the_commit(folder, monkeypatch, capsys):
-    real_replace = make_invoices.os.replace
+    real_replace = bookkeeping.os.replace
 
     def replace(src, dst):
         if str(dst).endswith("summary.csv"):
             raise OSError("pCloud hiccup")
         real_replace(src, dst)
-    monkeypatch.setattr(make_invoices.os, "replace", replace)
+    monkeypatch.setattr(bookkeeping.os, "replace", replace)
     assert commit_run(folder) == EXIT_COMMITTED
     assert len(ledger(folder)) == 40 and pdfs_on_disk(folder) == PDFS
     assert "summary.csv could not be replaced (pCloud hiccup)" in capsys.readouterr().err
@@ -335,8 +349,8 @@ def test_a_month_with_nothing_charged_is_recorded_under_the_clients_invoice(fold
                                                        "Tool wall finishing and delivery")]
     assert [r["invoice_no"] for r in rows] == ["INV-0005", "INV-0005"]
     assert not [r for r in ledger(folder) if r["row_type"] == "work" and not r["invoice_no"]]
-    assert "2026-11,Northside Makers Trust,INV-0005,2027-01,,25.75," in (
-        folder.path / "invoices" / "summary.csv").read_text()
+    assert "2026-11,Northside Makers Trust,INV-0005,2027-01,25.75," in (
+        folder.fy / "summary.csv").read_text()
 
 
 def test_rows_not_sent_are_written_back_for_notion(folder, capsys):

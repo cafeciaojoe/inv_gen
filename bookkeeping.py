@@ -11,15 +11,17 @@
 # # same versions. Move it forward deliberately when upgrading.
 # exclude-newer = "2026-10-23T00:00:00Z"
 # ///
-"""Turn a timesheet pasted from Notion into one PDF invoice per client per month.
+"""Bookkeeping: monthly invoices from a Notion timesheet, quarterly BAS figures.
 
-Run from a terminal with `uv run make_invoices.py`. Every path is resolved from
-the folder this file sits in, so it can be run from anywhere. The rules it
-follows are in the design brief.
+Run `uv run bookkeeping.py invoices` or `uv run bookkeeping.py bas`, or
+double-click the launcher for each. Every path is resolved from the folder this
+file sits in and the financial year's folder above it, so it can be run from
+anywhere. The rules it follows are in the design brief.
 """
 
 import csv
 import io
+import json
 import os
 import re
 import shutil
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -286,9 +289,7 @@ class Config:
     raw: dict  # the whole file, for the template's business/tax/payment blocks
     invoice_date: date
     invoice_date_set: bool  # True when [invoicing] invoice_date overrode today
-    gst_registered: bool
-    turnover_threshold: Decimal
-    turnover_warn_at: Decimal
+    gst_from: date | None  # the GST date of effect; None while unregistered
     tax_set_aside: Decimal  # share of each invoice, ex GST, to put aside for tax
     super_rate: Decimal  # share of each invoice, ex GST, to move into super
     home_currency: str
@@ -302,9 +303,25 @@ class Config:
     payment_note: str
     # Which rows' hours the invoice's work log shows; hourly rows always do.
     show_hours: dict[str, bool]  # billing type -> shown
-    # Where the month folders of PDFs and summary.csv go: [paths] invoices, or
-    # an invoices folder beside the script when that isn't set.
-    invoices_dir: Path
+    # The financial year's folder: the one the code folder sits in. Everything
+    # the script keeps is found from it; there are no path settings.
+    year_dir: Path
+
+    def gst_on(self, day: date) -> bool:
+        """Registered for GST on `day`: on or after the date of effect."""
+        return self.gst_from is not None and day >= self.gst_from
+
+    @property
+    def invoices_dir(self) -> Path:
+        return self.year_dir / "Invoices"
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.year_dir / "invoices_ledger.csv"
+
+    @property
+    def summary_path(self) -> Path:
+        return self.year_dir / "summary.csv"
 
 
 _KINDS = {
@@ -325,13 +342,22 @@ _KINDS = {
 # ignored, because ignoring one silently falls back to a default.
 SETTINGS = {
     "business": {"trading_name", "contact_name", "email", "phone", "address"},
-    "tax": {"gst_registered", "abn", "turnover_threshold", "turnover_warn_at",
-            "tax_set_aside", "super_rate"},
+    "tax": {"gst_registered_from", "abn", "tax_set_aside", "super_rate"},
     "currency": {"home", "source"},
     "invoicing": {"invoice_date", "number_prefix", "number_padding", "earlier_prefixes",
                   "payment_terms_days", "show_fixed_price_hours", "show_week_rate_hours"},
     "payment": {"note"},
-    "paths": {"invoices"},
+}
+# Settings from earlier versions, refused with what to do instead rather than
+# as unknown, since a config.txt carried over from last year will have them.
+RETIRED = {
+    ("tax", "gst_registered"): "is no longer used: put the date your GST registration took "
+        "effect instead, as gst_registered_from = 2026-08-03 under [tax], or leave it out "
+        "while unregistered. Then delete gst_registered.",
+    ("tax", "turnover_threshold"): "is no longer used, since GST registration doesn't lapse. "
+        "Delete that line.",
+    ("tax", "turnover_warn_at"): "is no longer used, since GST registration doesn't lapse. "
+        "Delete that line.",
 }
 CURRENCY_SETTINGS = {"rate", "as_at"}  # in each [currency.<CODE>]
 PAYMENT_SETTINGS = {"account_name", "bsb", "account_number", "iban", "swift_bic",
@@ -351,12 +377,16 @@ def check_settings(raw: dict, errors: list[str]) -> None:
         else:
             errors.append(f"config.txt — {key} {where} is not a setting the script knows")
 
-    paths = raw.get("paths")
-    if isinstance(paths, dict) and "preview_folder" in paths:
-        errors.append("config.txt — preview_folder under [paths] is no longer used: drafts go "
-                      "to a fresh temporary folder. Delete that line.")
-        paths = {k: v for k, v in paths.items() if k != "preview_folder"}
-        raw = {**raw, "paths": paths}
+    if isinstance(raw.get("paths"), dict):
+        errors.append("config.txt — [paths] is no longer used: invoices, the ledgers and "
+                      "summary.csv live in the financial year's folder, the one the code "
+                      "folder sits in. Delete the [paths] section.")
+        raw = {k: v for k, v in raw.items() if k != "paths"}
+    for (section, key), why in RETIRED.items():
+        block = raw.get(section)
+        if isinstance(block, dict) and key in block:
+            errors.append(f"config.txt — {key} under [{section}] {why}")
+            raw = {**raw, section: {k: v for k, v in block.items() if k != key}}
     for name, value in raw.items():
         if name not in SETTINGS:
             if isinstance(value, dict):
@@ -378,6 +408,7 @@ def check_settings(raw: dict, errors: list[str]) -> None:
 
 
 def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
+    """config.txt from the code folder `base`; the financial year's folder is its parent."""
     try:
         text = (base / "config.txt").read_text(encoding="utf-8-sig")
     except FileNotFoundError:
@@ -408,11 +439,10 @@ def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
     for key in ("trading_name", "address", "email"):
         setting("business", key, "text")
 
-    gst_registered = setting("tax", "gst_registered", "true or false")
-    if gst_registered:
+    gst_from = setting("tax", "gst_registered_from", "a date like 2026-11-30, without quotes",
+                       required=False)
+    if gst_from is not None:
         setting("tax", "abn", "text")
-    threshold = setting("tax", "turnover_threshold", "a number")
-    warn_at = setting("tax", "turnover_warn_at", "a number")
     shares = {key: setting("tax", key, "a number") for key in ("tax_set_aside", "super_rate")}
     for key, share in shares.items():
         if share is not None and not 0 <= share < 1:
@@ -453,17 +483,6 @@ def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
     show_fixed = setting("invoicing", "show_fixed_price_hours", "true or false", required=False)
     show_week = setting("invoicing", "show_week_rate_hours", "true or false", required=False)
 
-    # ~ is expanded and a relative path is taken from this folder. The folder
-    # itself is created when needed, but its parent has to exist, so a typo
-    # is refused instead of quietly making folders somewhere unexpected.
-    folder = setting("paths", "invoices", "text", required=False)
-    invoices_dir = base / "invoices"
-    if folder is not None:
-        invoices_dir = (base / Path(folder).expanduser()).resolve()
-        if not invoices_dir.parent.is_dir():
-            errors.append(f'config.txt — invoices under [paths] is "{folder}", but '
-                          f"{invoices_dir.parent} doesn't exist. Check the path.")
-
     payment = raw.get("payment", {})
     if not isinstance(payment, dict):
         payment = {}
@@ -476,9 +495,7 @@ def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
         raw=raw,
         invoice_date=override or today,
         invoice_date_set=override is not None,
-        gst_registered=gst_registered,
-        turnover_threshold=Decimal(threshold),
-        turnover_warn_at=Decimal(warn_at),
+        gst_from=gst_from,
         tax_set_aside=Decimal(shares["tax_set_aside"]),
         super_rate=Decimal(shares["super_rate"]),
         home_currency=home.upper(),
@@ -493,7 +510,7 @@ def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
         show_hours={"": True,
                     "week rate": True if show_week is None else show_week,
                     "fixed price": False if show_fixed is None else show_fixed},
-        invoices_dir=invoices_dir,
+        year_dir=base.parent,
     )
 
 
@@ -793,7 +810,7 @@ def load_timesheet(base: Path, errors: list[str]) -> tuple[list[Entry], str, dat
     return entries, table.line, pasted if relative_used else None
 
 
-# ---- ledger.csv -------------------------------------------------------------
+# ---- invoices_ledger.csv ----------------------------------------------------
 # Written by the script, apart from the opening rows entered by hand, so its
 # errors name a line number: unlike a Notion paste, the line is the thing to fix.
 
@@ -823,6 +840,7 @@ class LedgerCharge:
     period: str  # YYYY-MM; may be empty on an opening row entered by hand
     gst: Decimal  # in `currency`; 0 where none was charged
     gst_aud: Decimal
+    carried: bool = False  # copied from last year's ledger, still unpaid at its end
 
 
 @dataclass(frozen=True)
@@ -830,27 +848,34 @@ class Ledger:
     work: tuple[LedgerWork, ...]
     charges: tuple[LedgerCharge, ...]
     raw: bytes | None  # the file exactly as read; None before the first commit
+    # From the payment and set_aside rows: the latest row for an invoice is its
+    # current value, and a payment row with no date takes the paid date back.
+    paid: dict[str, date] = field(default_factory=dict)
+    notes: dict[str, str] = field(default_factory=dict)
 
 
 def parse_ledger(raw: bytes, errors: list[str]) -> Ledger:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        errors.append("ledger.csv — not UTF-8 text. Save it from Numbers as CSV (UTF-8).")
+        errors.append("invoices_ledger.csv — not UTF-8 text. Save it from Numbers as CSV "
+                      "(UTF-8).")
         return Ledger((), (), raw)
     reader = csv.reader(io.StringIO(text, newline=""))
     header = next(reader, None)
     if header != LEDGER_COLUMNS:
-        errors.append("ledger.csv — the header row doesn't match the columns the script "
+        errors.append("invoices_ledger.csv — the header row doesn't match the columns the script "
                       "writes:\n  " + ",".join(LEDGER_COLUMNS))
         return Ledger((), (), raw)
     work, charges = [], []
+    paid: dict[str, date] = {}
+    notes: dict[str, str] = {}
     for cells in reader:
         line = reader.line_num
         if not any(cells):
             continue
         if len(cells) != len(LEDGER_COLUMNS):
-            errors.append(f"ledger.csv — line {line}: has {len(cells)} fields, "
+            errors.append(f"invoices_ledger.csv — line {line}: has {len(cells)} fields, "
                           f"expected {len(LEDGER_COLUMNS)}")
             continue
         row = dict(zip(LEDGER_COLUMNS, cells))
@@ -860,7 +885,7 @@ def parse_ledger(raw: bytes, errors: list[str]) -> Ledger:
                                        date.fromisoformat(row["date"]),
                                        Decimal(row["hours"]), row["task"], row["project"],
                                        row["billing_type"].casefold(), row["description"]))
-            elif row["row_type"] == "charge":
+            elif row["row_type"] in ("charge", "carried"):
                 gst = Decimal(row["gst_amount"] or 0)
                 charges.append(LedgerCharge(row["invoice_no"],
                                             date.fromisoformat(row["invoice_date"]),
@@ -868,49 +893,117 @@ def parse_ledger(raw: bytes, errors: list[str]) -> Ledger:
                                             Decimal(row["amount_aud"]),
                                             row["currency"].upper(), Decimal(row["amount"]),
                                             row["period"], gst,
-                                            cents(gst * Decimal(row["fx_rate"] or 1))))
+                                            cents(gst * Decimal(row["fx_rate"] or 1)),
+                                            carried=row["row_type"] == "carried"))
+            elif row["row_type"] == "payment":
+                if row["date"]:
+                    paid[row["invoice_no"]] = date.fromisoformat(row["date"])
+                else:
+                    paid.pop(row["invoice_no"], None)
+            elif row["row_type"] == "set_aside":
+                notes[row["invoice_no"]] = row["description"]
             else:
-                errors.append(f'ledger.csv — line {line}: row_type "{row["row_type"]}" '
-                              f"is not work or charge")
+                errors.append(f'invoices_ledger.csv — line {line}: row_type "{row["row_type"]}" '
+                              "is not work, charge, carried, payment or set_aside")
         except (ValueError, InvalidOperation):
-            errors.append(f"ledger.csv — line {line}: a date isn't YYYY-MM-DD or a number "
-                          f"isn't a number\n  {','.join(cells)}")
-    return Ledger(tuple(work), tuple(charges), raw)
+            errors.append(f"invoices_ledger.csv — line {line}: a date isn't YYYY-MM-DD or a "
+                          f"number isn't a number\n  {','.join(cells)}")
+    return Ledger(tuple(work), tuple(charges), raw, paid, notes)
 
 
-def load_ledger(base: Path, folder: Path, errors: list[str]) -> Ledger:
-    """The ledger in the invoices folder, so each financial year's folder keeps its own."""
-    stray = base / "ledger.csv"
-    if folder != base and stray.exists():
-        # Left where it used to live. Reading neither would restart the numbering.
-        errors.append(f"ledger.csv — there is one beside the script, but the ledger lives in "
-                      f"{folder} now. Move it there.")
-        return Ledger((), (), None)
+def load_ledger(base: Path, config: Config, errors: list[str]) -> Ledger:
+    """invoices_ledger.csv, in the financial year's folder, so each year keeps its own."""
+    # Files left where earlier versions kept them. Reading none would restart
+    # the numbering, and the summary's paid dates would never be found.
+    for old in (base / "ledger.csv", config.invoices_dir / "ledger.csv",
+                config.year_dir / "ledger.csv"):
+        if old.exists():
+            errors.append(f"invoices_ledger.csv — found in {old.parent}. The ledger is now "
+                          f"invoices_ledger.csv in {config.year_dir}: rename it and move it "
+                          "there.")
+    old = config.invoices_dir / "summary.csv"
+    if old.exists():
+        errors.append(f"summary.csv — found in {old.parent}. It now lives in "
+                      f"{config.year_dir}: move it there.")
     try:
-        raw = (folder / "ledger.csv").read_bytes()
+        raw = config.ledger_path.read_bytes()
     except FileNotFoundError:
         return Ledger((), (), None)  # first run: created on the first commit
     return parse_ledger(raw, errors)
 
 
+def previous_year_dir(year_dir: Path) -> Path | None:
+    """The folder beside this one named with both years one lower: FY26-27 for FY27-28."""
+    found = list(re.finditer(r"(\d{2})-(\d{2})", year_dir.name))
+    if not found:
+        return None
+    m = found[-1]
+    years = f"{(int(m[1]) - 1) % 100:02d}-{(int(m[2]) - 1) % 100:02d}"
+    return year_dir.with_name(year_dir.name[:m.start()] + years + year_dir.name[m.end():])
+
+
+def carry_forward(config: Config, errors: list[str]) -> tuple[str | None, list[list[str]]]:
+    """Last year's unpaid invoices, as the first rows of this year's new ledger.
+
+    Their charge rows are copied as they were with row_type `carried`, and
+    each one's latest set aside note goes with it. Their payments are then
+    recorded this year, so a cash-basis BAS finds them in the quarter they're
+    paid. Read once, when this year has no ledger yet; an old year's folder
+    is otherwise never needed.
+    """
+    folder = previous_year_dir(config.year_dir)
+    if folder is None or not (folder / "invoices_ledger.csv").exists():
+        return None, []
+    raw = (folder / "invoices_ledger.csv").read_bytes()
+    found: list[str] = []
+    last = parse_ledger(raw, found)
+    if found:
+        errors += [f"{folder.name}/{e}" for e in found]
+        return None, []
+    unpaid = {c.invoice_no for c in last.charges} - set(last.paid)
+    clients = {c.invoice_no: c.client for c in last.charges}
+    rows = [["carried", *cells[1:]]
+            for cells in list(csv.reader(io.StringIO(raw.decode("utf-8"), newline="")))[1:]
+            if len(cells) == len(LEDGER_COLUMNS) and cells[0] in ("charge", "carried")
+            and cells[1] in unpaid]
+    for number in sorted(unpaid & set(last.notes)):
+        row = dict.fromkeys(LEDGER_COLUMNS, "")
+        row.update(row_type="set_aside", invoice_no=number, client=clients[number],
+                   description=last.notes[number])
+        rows.append([row[k] for k in LEDGER_COLUMNS])
+    return folder.name, rows
+
+
 # ---- summary.csv: what you type into it -------------------------------------
 
+# The two columns typed into summary.csv, found by header ignoring capitals and
+# written in capitals so they stand out as the ones to type in.
 PAID_ON = "paid on"
 SET_ASIDE = "set aside"  # free text; a note starting "done" means all moved
+NOT_PAID = "not paid"  # typed as PAID ON to take back a paid date
 
 
-def load_marks(folder: Path, errors: list[str]
-               ) -> tuple[dict[str, date], dict[str, str], bytes | None]:
-    """The paid on dates and set aside notes typed into summary.csv, and the file.
+@dataclass(frozen=True)
+class Change:
+    """A value typed into summary.csv that the ledger doesn't have yet."""
+    number: str
+    column: str  # PAID_ON or SET_ASIDE
+    old: str  # as recorded; "" when nothing is
+    new: str  # as typed; "" for a paid date taken back
 
-    Both are by invoice number. summary.csv is rebuilt on every commit, so
-    they are read first and carried into the new one; nothing else typed
-    there is kept. Columns are found by their header, so rows sorted in an
-    editor still match up, and a summary from before a column existed reads
-    as nothing typed in it.
+
+def load_marks(path: Path, errors: list[str]
+               ) -> tuple[dict[str, date | None], dict[str, str], bytes | None]:
+    """The PAID ON dates and SET ASIDE notes typed into summary.csv, and the file.
+
+    Both are by invoice number; a paid date of None is "not paid". What
+    differs from the ledger is recorded in it on commit (see typed_changes);
+    nothing else typed in the summary is kept. Columns are found by their
+    header, ignoring capitals, so rows sorted in an editor still match up, and
+    a summary from before a column existed reads as nothing typed in it.
     """
     try:
-        raw = (folder / "summary.csv").read_bytes()
+        raw = path.read_bytes()
     except FileNotFoundError:
         return {}, {}, None
     try:
@@ -928,7 +1021,7 @@ def load_marks(folder: Path, errors: list[str]
                       "can't be matched to invoices. Put the header row back.")
         return {}, {}, raw
     at = header.index("invoice")
-    paid: dict[str, date] = {}
+    paid: dict[str, date | None] = {}
     notes: dict[str, str] = {}
     for cells in reader:
         line = reader.line_num
@@ -950,12 +1043,15 @@ def load_marks(folder: Path, errors: list[str]
                     notes[number] = value
                 continue
             try:
-                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                if value.casefold() == NOT_PAID:
+                    day = None
+                elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                     raise ValueError
-                day = date.fromisoformat(value)
+                else:
+                    day = date.fromisoformat(value)
             except ValueError:
                 errors.append(f'summary.csv — line {line}: paid on "{value}" for {number} '
-                              "isn't a date like 2026-11-12")
+                              f'isn\'t a date like 2026-11-12, or "{NOT_PAID}"')
                 continue
             if number in paid:
                 errors.append(f"summary.csv — line {line}: {number} has a paid on date twice. "
@@ -963,6 +1059,25 @@ def load_marks(folder: Path, errors: list[str]
                 continue
             paid[number] = day
     return paid, notes, raw
+
+
+def typed_changes(ledger: Ledger, paid: dict[str, date | None],
+                  notes: dict[str, str]) -> list[Change]:
+    """What was typed into summary.csv that the ledger doesn't already say.
+
+    A blank cell never appears here, so a stale copy of the summary can't
+    take back a recorded date or note: only "not paid" takes a date back.
+    """
+    changes = []
+    for number, day in sorted(paid.items()):
+        recorded = ledger.paid.get(number)
+        if day != recorded:
+            changes.append(Change(number, PAID_ON, recorded.isoformat() if recorded else "",
+                                  day.isoformat() if day else ""))
+    for number, note in sorted(notes.items()):
+        if note != ledger.notes.get(number, ""):
+            changes.append(Change(number, SET_ASIDE, ledger.notes.get(number, ""), note))
+    return changes
 
 
 def set_aside_done(note: str) -> bool:
@@ -982,9 +1097,16 @@ class Inputs:
     ledger: Ledger
     timesheet_header: str  # as pasted, for timesheet_not_sent.txt
     relative_as_of: date | None = None  # set when Notion's relative dates were read
-    paid: dict[str, date] = field(default_factory=dict)  # from summary.csv's paid on
+    # Paid dates and set aside notes as they will be after this commit: the
+    # ledger's, with the changes typed into summary.csv applied.
+    paid: dict[str, date] = field(default_factory=dict)
     summary_raw: bytes | None = None  # summary.csv as read, to catch edits mid-run
-    set_aside: dict[str, str] = field(default_factory=dict)  # summary.csv's set aside notes
+    set_aside: dict[str, str] = field(default_factory=dict)
+    changes: tuple[Change, ...] = ()  # typed into summary.csv, recorded on commit
+    # Last year's unpaid invoices, when this year has no ledger yet: the year
+    # folder's name and the rows commit writes first. Already in `ledger`.
+    carried_from: str | None = None
+    carried: tuple[list[str], ...] = ()
 
 
 def load_inputs(base: Path, today: date, errors: list[str]) -> Inputs | None:
@@ -999,13 +1121,32 @@ def load_inputs(base: Path, today: date, errors: list[str]) -> Inputs | None:
     clients = load_clients(base, currencies, errors)
     rates = load_rates(base, errors)
     entries, header, relative_as_of = load_timesheet(base, errors)
-    ledger = load_ledger(base, config.invoices_dir, errors) if config else None
-    paid, notes, summary_raw = (load_marks(config.invoices_dir, errors) if config
-                                else ({}, {}, None))
+    ledger = load_ledger(base, config, errors) if config else None
+    carried_from, carried = None, []
+    if ledger is not None and ledger.raw is None:
+        carried_from, carried = carry_forward(config, errors)
+        if carried:
+            # As if already written, so the summary, the reminders and the
+            # numbering see them; raw stays None, as nothing is on disk yet.
+            found: list[str] = []
+            ledger = replace(parse_ledger(csv_text([LEDGER_COLUMNS, *carried]).encode(), found),
+                             raw=None)
+    typed_paid, typed_notes, summary_raw = (load_marks(config.summary_path, errors) if config
+                                            else ({}, {}, None))
     if errors:
         return None
+    changes = typed_changes(ledger, typed_paid, typed_notes)
+    paid, notes = dict(ledger.paid), dict(ledger.notes)
+    for c in changes:
+        if c.column == SET_ASIDE:
+            notes[c.number] = c.new
+        elif c.new:
+            paid[c.number] = date.fromisoformat(c.new)
+        else:
+            paid.pop(c.number, None)
     return Inputs(config, tuple(clients), rates, tuple(entries), ledger, header, relative_as_of,
-                  paid=paid, summary_raw=summary_raw, set_aside=notes)
+                  paid=paid, summary_raw=summary_raw, set_aside=notes, changes=tuple(changes),
+                  carried_from=carried_from if carried else None, carried=tuple(carried))
 
 
 # ---- Cross-file checks ------------------------------------------------------
@@ -1118,7 +1259,9 @@ def validate(inputs: Inputs, errors: list[str]) -> None:
     # earlier_prefixes, whose numbers are kept as they were sent. Anything else
     # is a typo the numbering would otherwise skip over.
     prefix = config.number_prefix
-    odd = sorted({n for n in (r.invoice_no for r in (*ledger.work, *ledger.charges))
+    # Carried invoices keep last year's numbers, which never count here.
+    own = (*ledger.work, *(c for c in ledger.charges if not c.carried))
+    odd = sorted({n for n in (r.invoice_no for r in own)
                   if n and all(sequence_of(n, p) is None
                                for p in (prefix, *config.earlier_prefixes))})
     # A paid on date for an invoice that doesn't exist, or one that can't be
@@ -1127,7 +1270,7 @@ def validate(inputs: Inputs, errors: list[str]) -> None:
     for number, day in sorted(inputs.paid.items()):
         if number not in issued:
             errors.append(f"summary.csv — paid on {day.isoformat()} for {number}, which isn't "
-                          "in ledger.csv. Check the invoice number.")
+                          "in invoices_ledger.csv. Check the invoice number.")
         elif day < issued[number]:
             errors.append(f"summary.csv — {number} is paid on {day.isoformat()}, before it "
                           f"was issued on {issued[number].isoformat()}")
@@ -1136,13 +1279,13 @@ def validate(inputs: Inputs, errors: list[str]) -> None:
                           f"run's invoice date ({config.invoice_date.isoformat()})")
     for number in sorted(set(inputs.set_aside) - set(issued)):
         errors.append(f"summary.csv — a set aside note for {number}, which isn't in "
-                      "ledger.csv. Check the invoice number.")
+                      "invoices_ledger.csv. Check the invoice number.")
 
     for number in odd:
         hint = ("" if number.startswith(prefix) else
                 ". If it is from an earlier numbering, add that prefix to earlier_prefixes "
                 "under [invoicing] in config.txt")
-        errors.append(f'ledger.csv — invoice number "{number}" is not number_prefix '
+        errors.append(f'invoices_ledger.csv — invoice number "{number}" is not number_prefix '
                       f'"{prefix}" followed by digits{hint}')
 
     # Per billed client: a rate for its tier, a way to pay, and today's rate.
@@ -1173,7 +1316,7 @@ def check_inputs(base: Path, today: date, errors: list[str]) -> Inputs | None:
     for name in TEMPLATE_FILES:
         if not (base / name).is_file():
             errors.append(f"{name} — not found in {base}. Copy the template/ folder in "
-                          "beside make_invoices.py.")
+                          "beside bookkeeping.py.")
     inputs = load_inputs(base, today, errors)
     if inputs is None or errors:
         return None
@@ -1287,7 +1430,8 @@ def sequence_of(number: str, prefix: str) -> int | None:
 
 def highest_invoice_number(ledger: Ledger, prefix: str) -> int:
     """The highest number with this prefix; an earlier numbering's are skipped."""
-    numbers = [sequence_of(r.invoice_no, prefix) for r in (*ledger.work, *ledger.charges)]
+    numbers = [sequence_of(r.invoice_no, prefix)
+               for r in (*ledger.work, *(c for c in ledger.charges if not c.carried))]
     return max((n for n in numbers if n is not None), default=0)
 
 
@@ -1465,7 +1609,7 @@ def compute(inputs: Inputs) -> Batch:
         client, entries = clients[name], groups[(month, name)]
         home = client.currency == config.home_currency
         fx = None if home else config.fx[client.currency].rate
-        lines = charge_lines(entries, client, card, fx, config.gst_registered)
+        lines = charge_lines(entries, client, card, fx, config.gst_on(config.invoice_date))
         if not lines:
             uncharged.append((month, name))
             continue
@@ -1477,7 +1621,8 @@ def compute(inputs: Inputs) -> Batch:
             date=config.invoice_date,
             due_date=config.invoice_date + timedelta(days=config.terms_days),
             fx_rate=Decimal(1) if home else fx,
-            gst_treatment=client.gst_treatment if config.gst_registered else "unregistered",
+            gst_treatment=(client.gst_treatment if config.gst_on(config.invoice_date)
+                           else "unregistered"),
             lines=tuple(lines),
             entries=tuple(entries),
             show_hours=config.show_hours,
@@ -1532,7 +1677,7 @@ def invoice_context(inv: Invoice, config: Config, draft: bool) -> dict:
     return {
         "draft": draft,
         "business": config.raw["business"],
-        "tax": {"gst_registered": config.gst_registered,
+        "tax": {"gst_registered": config.gst_on(inv.date),
                 "abn": config.raw["tax"].get("abn"), "gst_rate": GST_RATE},
         "invoice": {"number": inv.number, "date": long_date(inv.date),
                     "due_date": long_date(inv.due_date), "period": f"{inv.month:%B %Y}"},
@@ -1617,7 +1762,8 @@ def rate_card_pages(base: Path, inputs: Inputs, today: date) -> dict[str, str]:
         listed = present[:i + 1]
         context = {
             "business": config.raw["business"],
-            "tax": {"gst_registered": config.gst_registered, "abn": config.raw["tax"].get("abn")},
+            "tax": {"gst_registered": config.gst_on(today),
+                    "abn": config.raw["tax"].get("abn")},
             "as_at": long_date(today),
             "headers": card.headers,
             "units": UNITS,
@@ -1631,29 +1777,23 @@ def rate_card_pages(base: Path, inputs: Inputs, today: date) -> dict[str, str]:
     return pages
 
 
-# ---- Turnover and the preview summary ---------------------------------------
+# ---- The preview summary ----------------------------------------------------
 
 
-def year_before(d: date) -> date:
-    try:
-        return d.replace(year=d.year - 1)
-    except ValueError:  # 29 February
-        return d.replace(year=d.year - 1, day=28)
+def year_to_date(ledger: Ledger, batch: Batch | None, end: date) -> Decimal:
+    """Invoiced this financial year up to `end`'s month, in AUD before GST.
 
-
-def rolling_turnover(ledger: Ledger, batch: Batch | None, end: date) -> Decimal:
-    """GST turnover for the 12 months ending `end`, in AUD, excluding GST.
-
-    Export sales count in full: GST-free is not the same as outside the
-    threshold. Summing amount_aud rather than amount keeps SEK invoices from
-    being added to AUD ones.
+    By the month each invoice covers, as the summary's year row is. Summing
+    amount_aud rather than amount keeps SEK invoices from being added to AUD
+    ones. Carried invoices are last year's, so they don't count.
     """
-    start = year_before(end)
-    charges = [c.amount_aud for c in ledger.charges if start < c.invoice_date <= end]
+    first, last = f"{financial_year_start(end):%Y-%m}", f"{end:%Y-%m}"
+    total = sum((c.amount_aud for c in ledger.charges
+                 if first <= (c.period or f"{c.invoice_date:%Y-%m}") <= last), Decimal(0))
     if batch is not None:
-        charges += [l.amount_aud for inv in batch.invoices if start < inv.date <= end
-                    for l in inv.lines]
-    return sum(charges, Decimal(0))
+        total += sum((l.amount_aud for inv in batch.invoices
+                      if first <= f"{inv.month:%Y-%m}" <= last for l in inv.lines), Decimal(0))
+    return total
 
 
 def preview_summary(inputs: Inputs, batch: Batch, preview: Path) -> list[str]:
@@ -1669,6 +1809,31 @@ def preview_summary(inputs: Inputs, batch: Batch, preview: Path) -> list[str]:
                        f"{inv.client.currency}  {inv.total:>12,.2f}")
     else:
         out.append("  No invoices: nothing in timesheet.txt charges anything this run.")
+
+    if inputs.carried_from:
+        carried: dict[str, list[LedgerCharge]] = {}
+        for c in inputs.ledger.charges:
+            carried.setdefault(c.invoice_no, []).append(c)
+        nw = max(len(number) for number in carried)
+        cw = max(len(cs[0].client) for cs in carried.values())
+        out += ["", f"Carried from {inputs.carried_from}, unpaid at its end: written first "
+                    "to this year's ledger on commit"]
+        for number, cs in carried.items():
+            owed = sum((c.amount + c.gst for c in cs), Decimal(0))
+            out.append(f"  {number:<{nw}}  {cs[0].client:<{cw}}  {cs[0].currency} {owed:>12,.2f}")
+
+    # What was typed into summary.csv since the last commit, so a stale copy
+    # saved over a newer one shows up here rather than going unnoticed.
+    if inputs.changes:
+        nw = max(len(c.number) for c in inputs.changes)
+        out += ["", "Typed into summary.csv, recorded in the ledger on commit"]
+        for c in inputs.changes:
+            if c.column == PAID_ON:
+                new, was = c.new or NOT_PAID, c.old
+            else:
+                new, was = f'"{c.new}"', f'"{c.old}"' if c.old else ""
+            line = f"  {c.number:<{nw}}  {c.column.upper():<9}  {new}"
+            out.append(f"{line}  (was {was})" if was else line)
 
     # Invoices already sent and past their terms with no paid on date, so a
     # late payer gets noticed. The amount is what the client owes, GST included.
@@ -1740,17 +1905,10 @@ def preview_summary(inputs: Inputs, batch: Batch, preview: Path) -> list[str]:
         out += ["", "Recent Notion dates (Yesterday, Last Thursday) read as of "
                     f"{long_date(inputs.relative_as_of)}, the day timesheet.txt was saved."]
 
-    turnover = rolling_turnover(inputs.ledger, batch, config.invoice_date)
-    threshold = config.turnover_threshold
-    out += ["", f"Turnover, last 12 months: A${turnover:,.2f} of A${threshold:,.0f}, "
+    fy = financial_year_start(config.invoice_date)
+    out += ["", f"Invoiced this financial year ({fy.year}–{(fy.year + 1) % 100:02d}): "
+                f"A${year_to_date(inputs.ledger, batch, config.invoice_date):,.2f} before GST, "
                 "including this run"]
-    if not config.gst_registered:
-        if turnover >= threshold:
-            out.append("  ! Over the GST threshold. Registration is due within 21 days of "
-                       "crossing it, backdated to the day it was crossed.")
-        elif turnover >= threshold * config.turnover_warn_at:
-            out.append(f"  ! Past {config.turnover_warn_at:.0%} of the GST registration "
-                       "threshold.")
 
     if batch.invoices:
         drafts = "The draft invoice" + ("s" if len(batch.invoices) > 1 else "")
@@ -1758,12 +1916,12 @@ def preview_summary(inputs: Inputs, batch: Batch, preview: Path) -> list[str]:
     else:
         listed = "The rate cards and summary.csv"
     out += ["", f"{listed} are open in Finder: {preview}"]
-    # Said before commit, so a [paths] line left commented out is noticed in time.
-    out += ["", f"On commit, invoices, summary.csv and ledger.csv go to {config.invoices_dir}"]
+    out += ["", f"On commit, invoices go to {config.invoices_dir}, and invoices_ledger.csv "
+                f"and summary.csv to {config.year_dir}"]
     if inputs.ledger.raw is None and batch.invoices:
         # A new financial year's folder starts a new ledger, and numbering with it.
-        out.append(f"  No ledger.csv there yet: numbering starts at {batch.invoices[0].number}, "
-                   "and commit makes one.")
+        out.append(f"  No invoices_ledger.csv there yet: numbering starts at "
+                   f"{batch.invoices[0].number}, and commit makes one.")
     return out
 
 
@@ -1787,9 +1945,13 @@ def not_sent_table(inputs: Inputs, batch: Batch) -> bytes | None:
     def line(e: Entry) -> str:
         return e.line.replace(e.date_text, full_date(e.date), 1) if e.date_text else e.line
 
-    width = len(split_row(inputs.timesheet_header) or [])
-    lines = [inputs.timesheet_header, "| " + " | ".join(["---"] * width) + " |",
-             *(line(e) for e in rows)]
+    return pipe_table(inputs.timesheet_header, [line(e) for e in rows])
+
+
+def pipe_table(header: str, rows: list[str]) -> bytes:
+    """A pasted table's header row and a divider, then `rows`, ready to save."""
+    width = len(split_row(header) or [])
+    lines = [header, "| " + " | ".join(["---"] * width) + " |", *rows]
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
@@ -1832,6 +1994,71 @@ def replace_atomically(path: Path, data: bytes) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+# ---- Ledger protection ------------------------------------------------------
+
+
+def committed_copy(ledger: Path) -> Path:
+    """The hidden copy of a ledger as its last commit wrote it."""
+    return ledger.with_name(f".{ledger.name}.committed")
+
+
+def protect(ledger: Path) -> None:
+    """After a commit: keep a copy of the ledger as written, and make both read-only.
+
+    Read-only is best effort, since a sync service may not keep the
+    permission; the copy is the real guard (see ledger_unchanged).
+    """
+    replace_atomically(committed_copy(ledger), ledger.read_bytes())
+    for path in (ledger, committed_copy(ledger)):
+        try:
+            os.chmod(path, 0o444)
+        except OSError:
+            pass
+
+
+def ledger_unchanged(ledger: Path, ask) -> bool:
+    """True if the ledger is as its last commit left it, or the person accepts it as is.
+
+    Each mode writes its ledger only on commit, so a ledger that differs
+    from its copy was changed outside the script: by hand, by a sync
+    conflict, or by mistake. The rows that differ are shown, and only a
+    typed `accept` lets the run go on. A ledger with no copy yet (the first
+    run of this version, or a new year) is taken as it is.
+    """
+    copy = committed_copy(ledger)
+    if not copy.exists():
+        return True
+    now = ledger.read_bytes() if ledger.exists() else b""
+    then = copy.read_bytes()
+    if now == then:
+        return True
+    old = then.decode("utf-8", "replace").splitlines()
+    new = now.decode("utf-8", "replace").splitlines()
+    removed = [line for line in old if line not in new]
+    added = [line for line in new if line not in old]
+
+    def listed(label: str, lines: list[str]) -> list[str]:
+        shown = [f"  {label} {line}" for line in lines[:10]]
+        return shown + ([f"  … and {len(lines) - 10} more"] if len(lines) > 10 else [])
+
+    what = "is missing" if not ledger.exists() else "was changed outside the script"
+    print(f"\n{ledger.name} {what} since its last commit:", file=sys.stderr)
+    print("\n".join(listed("removed:", removed) + listed("added:  ", added)), file=sys.stderr)
+    try:
+        answer = ask(f"\nIf you made this change on purpose, type accept to keep {ledger.name} "
+                     "as it is now. Anything else stops: ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip() != "accept":
+        print("\nStopped. Nothing was written.", file=sys.stderr)
+        return False
+    if ledger.exists():
+        replace_atomically(copy, now)
+    else:
+        copy.unlink()
+    return True
 
 
 def ledger_rows(batch: Batch, config: Config) -> list[list[str]]:
@@ -1891,23 +2118,20 @@ class SummaryInvoice:
     to_super: Decimal  # to move into super, from the total ex GST
 
 
-def summary_rows(ledger: Ledger, config: Config, paid: dict[str, date],
-                 notes: dict[str, str]) -> list[list[str]]:
+def summary_rows(ledger: Ledger, config: Config) -> list[list[str]]:
     """summary.csv: every invoice, grouped by the month it covers, all in AUD.
 
-    It is for reading, not for sums. Each invoice row has the day it was
-    paid, typed in by hand and carried over from the last summary; its hours
-    (every hour on it, charged or not); its amount ex GST split by billing
-    type, and its invoice total; its GST; what to put aside from it for tax
-    and for super, at the shares set in config.txt, so a late payment can be
-    dealt with on its own; the set aside note, typed in by hand and carried
-    over like the paid on date; and last, the salary: what's left for the
-    spending account, the invoice total less tax and super, since the GST
-    paid on top of it is the ATO's.
-    Each month ends with a Total row adding up the same columns, then a
-    blank row. Last come the financial year to date, in the same columns,
-    and the rolling 12 months that count toward GST registration, both as
-    of the run's invoice date.
+    It is for reading, not for sums, and is built from the ledger alone. Each
+    invoice row has its hours (every hour on it, charged or not); its amount
+    ex GST split by billing type, and its invoice total; its GST; what to put
+    aside from it for tax and for super, at the shares set in config.txt, so
+    a late payment can be dealt with on its own; the salary, what's left for
+    the spending account: the invoice total less tax and super, since the GST
+    paid on top of it is the ATO's. Last, at the far right, the two columns
+    typed in by hand, PAID ON and SET ASIDE, as the ledger now records them.
+    Each month ends with a Total row adding up the same columns, then a blank
+    row. Last comes the financial year to date, in the same columns, as of
+    the run's invoice date.
     """
     end = config.invoice_date
     hours: dict[str, Decimal] = {}
@@ -1927,7 +2151,8 @@ def summary_rows(ledger: Ledger, config: Config, paid: dict[str, date],
         invoices.append(SummaryInvoice(
             month=cs[0].period or f"{cs[0].invoice_date:%Y-%m}",  # an opening row may lack one
             client=cs[0].client, number=number, invoiced=f"{cs[0].invoice_date:%Y-%m}",
-            paid_on=paid.get(number), hours=hours.get(number, Decimal(0)), by_type=by_type,
+            paid_on=ledger.paid.get(number), hours=hours.get(number, Decimal(0)),
+            by_type=by_type,
             total=total, gst=sum((c.gst_aud for c in cs), Decimal(0)),
             tax=cents(total * config.tax_set_aside), to_super=cents(total * config.super_rate)))
     invoices.sort(key=lambda i: (i.month, i.number))
@@ -1957,31 +2182,28 @@ def summary_rows(ledger: Ledger, config: Config, paid: dict[str, date],
         return money(add(i.total - i.tax - i.to_super for i in group))
 
     names = [name for _, name in SUMMARY_TYPES]
-    header = ["month", "client", "invoice", "invoiced", PAID_ON, "hours", *names,
-              "invoice total", "GST", "tax set aside", "super", SET_ASIDE, "salary"]
+    header = ["month", "client", "invoice", "invoiced", "hours", *names,
+              "invoice total", "GST", "tax set aside", "super", "salary",
+              PAID_ON.upper(), SET_ASIDE.upper()]
     out = [header]
     for month in sorted({i.month for i in invoices}):
         group = [i for i in invoices if i.month == month]
         out += [[month, i.client, i.number, i.invoiced,
-                 i.paid_on.isoformat() if i.paid_on else "", *figures([i]),
-                 notes.get(i.number, ""), salary([i])]
+                 *figures([i]), salary([i]), i.paid_on.isoformat() if i.paid_on else "",
+                 ledger.notes.get(i.number, "")]
                 for i in group]
-        out.append([month, "Total", "", "", "", *figures(group), "", salary(group)])
+        out.append([month, "Total", "", "", *figures(group), salary(group), "", ""])
         out.append([])
 
     fy = financial_year_start(end)
     this_year = [i for i in invoices if f"{fy:%Y-%m}" <= i.month <= f"{end:%Y-%m}"]
     label = f"Financial year {fy.year}–{(fy.year + 1) % 100:02d} to date"
-    out.append([label, "", "", "", "", *figures(this_year), "", salary(this_year)])
-    rolling = [""] * len(header)
-    rolling[0] = f"Rolling 12 months to {end.isoformat()} (GST turnover)"
-    rolling[header.index("invoice total")] = f"{rolling_turnover(ledger, None, end):.2f}"
-    out.append(rolling)
+    out.append([label, "", "", "", *figures(this_year), salary(this_year), "", ""])
     return out
 
 
 def appended_ledger(inputs: Inputs, batch: Batch) -> tuple[bytes, list[list[str]]]:
-    """ledger.csv as it will be after this commit, and the rows it gains.
+    """invoices_ledger.csv as it will be after this commit, and the rows it gains.
 
     The existing bytes are kept exactly; the new rows only ever follow them.
     """
@@ -1990,15 +2212,30 @@ def appended_ledger(inputs: Inputs, batch: Batch) -> tuple[bytes, list[list[str]
         old = csv_text([LEDGER_COLUMNS]).encode()
     elif not old.endswith(b"\n"):
         old += b"\n"
-    rows = ledger_rows(batch, inputs.config)
+    rows = [*inputs.carried, *ledger_rows(batch, inputs.config), *change_rows(inputs)]
     return old + csv_text(rows).encode("utf-8"), rows
+
+
+def change_rows(inputs: Inputs) -> list[list[str]]:
+    """A payment or set_aside row for each value typed into summary.csv that
+    the ledger doesn't have yet. Nothing already in the ledger is changed."""
+    clients = {c.invoice_no: c.client for c in inputs.ledger.charges}
+    rows = []
+    for c in inputs.changes:
+        row = dict.fromkeys(LEDGER_COLUMNS, "")
+        row.update(invoice_no=c.number, client=clients.get(c.number, ""))
+        if c.column == PAID_ON:
+            row.update(row_type="payment", date=c.new)
+        else:
+            row.update(row_type="set_aside", description=c.new)
+        rows.append([row[k] for k in LEDGER_COLUMNS])
+    return rows
 
 
 def summary_after(inputs: Inputs, batch: Batch) -> bytes:
     """summary.csv as it will be after this commit, built for the preview."""
     new_ledger, _ = appended_ledger(inputs, batch)
-    rows = summary_rows(parse_ledger(new_ledger, []), inputs.config, inputs.paid,
-                        inputs.set_aside)
+    rows = summary_rows(parse_ledger(new_ledger, []), inputs.config)
     return csv_text(rows).encode("utf-8")
 
 
@@ -2014,13 +2251,13 @@ def commit(base: Path, inputs: Inputs, batch: Batch, summary: bytes,
     """
     config = inputs.config
     folder_of_invoices = config.invoices_dir
-    ledger_path = folder_of_invoices / "ledger.csv"
-    summary_path = folder_of_invoices / "summary.csv"
+    ledger_path = config.ledger_path
+    summary_path = config.summary_path
 
     def shown(path: Path) -> str:
-        """A path as the person reads it: from the invoicing folder when inside it."""
+        """A path as the person reads it: from the financial year's folder."""
         try:
-            return str(path.relative_to(base))
+            return str(path.relative_to(config.year_dir))
         except ValueError:
             return str(path)
 
@@ -2032,12 +2269,12 @@ def commit(base: Path, inputs: Inputs, batch: Batch, summary: bytes,
         if path.exists():
             # Numbers continue from the ledger, so a file here means an earlier
             # commit stopped partway or the file was put there by hand.
-            problems.append(f"{shown(path)} — already exists, but ledger.csv has no "
+            problems.append(f"{shown(path)} — already exists, but invoices_ledger.csv has no "
                             "record of it. If it was never sent, delete it and run again.")
     current = ledger_path.read_bytes() if ledger_path.exists() else None
     if current != inputs.ledger.raw:
-        problems.append("ledger.csv — changed while the drafts were open. Run again, so this "
-                        "run is checked against the new version.")
+        problems.append("invoices_ledger.csv — changed while the drafts were open. Run again, "
+                        "so this run is checked against the new version.")
     # summary.csv holds the paid on dates typed into it; replacing a version
     # saved after the run read it would lose them.
     current = summary_path.read_bytes() if summary_path.exists() else None
@@ -2086,15 +2323,25 @@ def commit(base: Path, inputs: Inputs, batch: Batch, summary: bytes,
         for folder in reversed(made):  # empty now, so this can't remove anything else
             folder.rmdir()
         print("\nThe commit did not finish. The files it had written were removed and "
-              "ledger.csv is unchanged.", file=sys.stderr)
+              "invoices_ledger.csv is unchanged.", file=sys.stderr)
         raise
+
+    # Protected even when nothing was added, so the first run of this
+    # version starts guarding a ledger it didn't write.
+    if ledger_path.exists():
+        try:
+            protect(ledger_path)
+        except OSError as exc:
+            print(f"{ledger_path.name}: its committed copy could not be saved ({exc}). The "
+                  "next commit saves it.", file=sys.stderr)
 
     if written:
         print(f"\nCommitted {len(written)} invoice{'s' if len(written) != 1 else ''}:")
         print("\n".join(f"  {shown(path)}" for path in written))
-        print(f"{shown(ledger_path)}: {len(rows)} rows added.")
     else:
         print("\nNo invoices this run.")
+    if rows:
+        print(f"{shown(ledger_path)}: {len(rows)} rows added.")
 
     # The summary is already fully written beside its target, so all that is
     # left is one rename. It is derived from the ledger, so even if that fails
@@ -2104,8 +2351,9 @@ def commit(base: Path, inputs: Inputs, batch: Batch, summary: bytes,
         print(f"{shown(summary_path)}: replaced with the one in the preview.")
     except OSError as exc:
         staged_summary.unlink(missing_ok=True)
-        print(f"summary.csv could not be replaced ({exc}). The invoices and ledger.csv are "
-              "kept; summary.csv is rebuilt on the next commit.", file=sys.stderr)
+        print(f"summary.csv could not be replaced ({exc}). The invoices and "
+              "invoices_ledger.csv are kept; summary.csv is rebuilt on the next commit.",
+              file=sys.stderr)
 
     # Rows not sent go back to Notion. An old file is removed, so a stale list
     # can't be pasted back by mistake.
@@ -2121,6 +2369,17 @@ def commit(base: Path, inputs: Inputs, batch: Batch, summary: bytes,
             staged_not_sent.unlink(missing_ok=True)
         print(f"{NOT_SENT} could not be written ({exc}). The rows not sent are listed "
               "above; put them back in Notion by hand.", file=sys.stderr)
+
+    # Its rows are in the ledger now, or in timesheet_not_sent.txt, so the
+    # timesheet is emptied down to its header: a later run made only to
+    # record payments then isn't stopped by these rows being billed already.
+    if inputs.entries:
+        try:
+            replace_atomically(base / "timesheet.txt", pipe_table(inputs.timesheet_header, []))
+            print("timesheet.txt: emptied down to its header.")
+        except OSError as exc:
+            print(f"timesheet.txt could not be emptied ({exc}). Delete its rows by hand "
+                  "before the next run.", file=sys.stderr)
 
     # The rate cards replace the last ones. Like summary.csv they are derived,
     # so a failure here costs nothing the next commit won't redo.
@@ -2139,7 +2398,7 @@ def commit(base: Path, inputs: Inputs, batch: Batch, summary: bytes,
     return []
 
 
-NOTION_FILES = ("clients.txt", "rates.txt", "timesheet.txt")
+NOTION_FILES = ("clients.txt", "rates.txt", "timesheet.txt", "expenses.txt")
 
 
 def report_errors(errors: list[str]) -> None:
@@ -2161,6 +2420,8 @@ def run(base: Path, today: date, ask=input, open_folder=open_in_finder) -> int:
     `today`, `ask` and `open_folder` are parameters so tests can pin the date,
     answer the prompt and skip Finder; the command line passes the real ones.
     """
+    if not ledger_unchanged(base.parent / "invoices_ledger.csv", ask):
+        return EXIT_REFUSED
     errors: list[str] = []
     inputs = check_inputs(base, today, errors)
     if inputs is None:
@@ -2202,9 +2463,663 @@ def run(base: Path, today: date, ask=input, open_folder=open_in_finder) -> int:
         shutil.rmtree(preview, ignore_errors=True)
 
 
-def main() -> int:
+# ---- Expenses and the BAS ---------------------------------------------------
+# The `bas` mode: expenses pasted from Notion into expenses.txt are recorded in
+# expenses_ledger.csv, and once a quarter has ended, the three simpler-BAS
+# figures are worked out from them and from the payments in
+# invoices_ledger.csv. Cash basis: a sale counts when it's paid.
+
+EXPENSE_COLUMNS = [
+    "row_type",  # expense or report
+    "date", "supplier", "what", "total", "currency", "gst", "business_pct", "receipt", "note",
+    "fx_rate", "fx_date", "fx_source", "total_aud", "gst_aud",
+    "recorded",  # the day the row was committed
+    "quarter", "g1", "gst_1a", "gst_1b", "invoices",  # report rows only
+]
+FRANKFURTER = "Frankfurter (frankfurter.dev)"
+
+
+@dataclass(frozen=True)
+class Expense:
+    date: date
+    supplier: str
+    what: str
+    total: Decimal  # in `currency`, as paid
+    currency: str
+    gst: Decimal  # in `currency`, as on the receipt; 0 if none or not claimable
+    business_pct: Decimal  # 0 to 100
+    receipt: str  # a file name in Expenses/ without its extension; may be empty
+    note: str
+    fx_rate: Decimal  # AUD per one unit of `currency`; 1 for AUD
+    fx_date: date | None  # the day the rate is for; None for AUD
+    fx_source: str
+    total_aud: Decimal
+    gst_aud: Decimal
+    recorded: date | None = None  # None while only pasted
+    line: str = ""  # as pasted, for messages
+
+    @property
+    def credit(self) -> Decimal:
+        """The GST credit claimed: the GST in AUD times the business share."""
+        return cents(self.gst_aud * self.business_pct / 100)
+
+    @property
+    def key(self) -> tuple:
+        """What makes two expenses the same purchase, for the duplicate check."""
+        return (self.date, self.supplier.casefold(), self.what.casefold(), self.total,
+                self.currency)
+
+
+@dataclass(frozen=True)
+class Report:
+    quarter: str  # its name, like "2026 Oct–Dec"
+    recorded: date
+    g1: Decimal
+    gst_1a: Decimal
+    gst_1b: Decimal
+    invoices: tuple[str, ...]  # whose payments made up G1
+
+
+@dataclass(frozen=True)
+class ExpensesLedger:
+    expenses: tuple[Expense, ...]
+    reports: tuple[Report, ...]
+    raw: bytes | None  # the file exactly as read; None before the first commit
+
+
+def parse_expenses_ledger(raw: bytes, errors: list[str]) -> ExpensesLedger:
+    name = "expenses_ledger.csv"
     try:
-        return run(SCRIPT_DIR, date.today())
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        errors.append(f"{name} — not UTF-8 text.")
+        return ExpensesLedger((), (), raw)
+    reader = csv.reader(io.StringIO(text, newline=""))
+    if next(reader, None) != EXPENSE_COLUMNS:
+        errors.append(f"{name} — the header row doesn't match the columns the script "
+                      "writes:\n  " + ",".join(EXPENSE_COLUMNS))
+        return ExpensesLedger((), (), raw)
+    expenses, reports = [], []
+    for cells in reader:
+        line = reader.line_num
+        if not any(cells):
+            continue
+        if len(cells) != len(EXPENSE_COLUMNS):
+            errors.append(f"{name} — line {line}: has {len(cells)} fields, "
+                          f"expected {len(EXPENSE_COLUMNS)}")
+            continue
+        row = dict(zip(EXPENSE_COLUMNS, cells))
+        try:
+            if row["row_type"] == "expense":
+                expenses.append(Expense(
+                    date.fromisoformat(row["date"]), row["supplier"], row["what"],
+                    Decimal(row["total"]), row["currency"], Decimal(row["gst"]),
+                    Decimal(row["business_pct"]), row["receipt"], row["note"],
+                    Decimal(row["fx_rate"]),
+                    date.fromisoformat(row["fx_date"]) if row["fx_date"] else None,
+                    row["fx_source"], Decimal(row["total_aud"]), Decimal(row["gst_aud"]),
+                    date.fromisoformat(row["recorded"])))
+            elif row["row_type"] == "report":
+                reports.append(Report(row["quarter"], date.fromisoformat(row["recorded"]),
+                                      Decimal(row["g1"]), Decimal(row["gst_1a"]),
+                                      Decimal(row["gst_1b"]), tuple(row["invoices"].split())))
+            else:
+                errors.append(f'{name} — line {line}: row_type "{row["row_type"]}" is not '
+                              "expense or report")
+        except (ValueError, InvalidOperation):
+            errors.append(f"{name} — line {line}: a date isn't YYYY-MM-DD or a number isn't "
+                          f"a number\n  {','.join(cells)}")
+    return ExpensesLedger(tuple(expenses), tuple(reports), raw)
+
+
+# ---- Quarters ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Quarter:
+    start: date
+    end: date
+
+    @property
+    def name(self) -> str:
+        """Like "2026 Oct–Dec": the calendar year of its first month, then its months."""
+        return f"{self.start.year} {self.start:%b}–{self.end:%b}"
+
+
+def quarters_of(year_start: date) -> tuple[Quarter, ...]:
+    """The financial year's quarters: Jul–Sep, Oct–Dec, Jan–Mar, Apr–Jun."""
+    firsts = [date(year_start.year + (6 + 3 * i) // 12, (6 + 3 * i) % 12 + 1, 1)
+              for i in range(5)]
+    return tuple(Quarter(a, b - timedelta(days=1)) for a, b in zip(firsts, firsts[1:]))
+
+
+def folder_year_start(year_dir: Path) -> date | None:
+    """1 July of the financial year a folder is named for: FY26-27 starts 1 July 2026."""
+    found = list(re.finditer(r"(\d{2})-(\d{2})", year_dir.name))
+    if not found or (int(found[-1][1]) + 1) % 100 != int(found[-1][2]):
+        return None
+    return date(2000 + int(found[-1][1]), 7, 1)
+
+
+# ---- expenses.txt -------------------------------------------------------------
+
+
+def fetch_rate(currency: str, day: date) -> tuple[Decimal, date]:
+    """AUD per one `currency` on `day`, from Frankfurter: the European Central
+    Bank's reference rates, the same source as for invoices. On a day with no
+    rate it gives the last working day's; the date returned is the one used."""
+    url = f"https://api.frankfurter.dev/v1/{day.isoformat()}?from={currency}&to=AUD"
+    with urllib.request.urlopen(url, timeout=20) as response:
+        data = json.load(response, parse_float=Decimal)
+    return Decimal(data["rates"]["AUD"]), date.fromisoformat(data["date"])
+
+
+def list_receipts(folder: Path) -> dict[str, list[str]]:
+    """The files in Expenses/, by name without extension and ignoring capitals."""
+    found: dict[str, list[str]] = {}
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and not path.name.startswith("."):
+                found.setdefault(path.stem.casefold(), []).append(path.name)
+    return found
+
+
+def notion_date(text: str, pasted: date) -> tuple[date | str, bool]:
+    """A date as Notion pastes it, or why it isn't one, and whether it was relative."""
+    text = text.lstrip("@").strip()
+    try:
+        return datetime.strptime(text, "%B %d, %Y").date(), False
+    except ValueError:
+        day = notion_relative_date(text, pasted)
+        return day, isinstance(day, date)
+
+
+def load_expenses(base: Path, today: date, year_start: date, receipts: dict[str, list[str]],
+                  book: ExpensesLedger, errors: list[str]
+                  ) -> tuple[list[Expense], str, date | None]:
+    """The pasted expenses, checked and in AUD; the header row as pasted (to empty
+    the file on commit); and the day relative dates were read as of, if any were."""
+    table = read_table(base, "expenses.txt", errors)
+    if table is None:
+        return [], "", None
+    col = columns(table, ["Date paid", "Supplier", "What", "Total", "Currency", "GST",
+                          "Business %", "Receipt", "Note"], errors)
+    if col is None:
+        return [], table.line, None
+    pasted = date.fromtimestamp((base / "expenses.txt").stat().st_mtime)
+    relative_used = False
+    recorded = {e.key for e in book.expenses}
+    in_paste: set[tuple] = set()
+    rates: dict[tuple[str, date], tuple[Decimal, date]] = {}
+    expenses = []
+
+    def bad(problem: str, row: Row, allowed: str | None = None):
+        errors.append(row_error("expenses.txt", problem, row.line, allowed))
+
+    for row in table.rows:
+        cell = lambda name: row.cells[col[name]]
+        problems_before = len(errors)
+
+        day, relative = notion_date(cell("Date paid"), pasted)
+        if isinstance(day, str):
+            bad(f'Date paid "{cell("Date paid")}" {day}', row,
+                "dates like November 2, 2026, or Notion's Today, Yesterday or Last Thursday "
+                "from the last week")
+        elif day > today:
+            bad(f'Date paid "{cell("Date paid")}" is after today', row)
+        elif day < year_start:
+            bad(f'Date paid "{cell("Date paid")}" is before this financial year, which '
+                f"starts {long_date(year_start)}", row,
+                "this year's expenses; record earlier ones in last year's folder")
+        relative_used |= relative
+
+        for name in ("Supplier", "What"):
+            if not cell(name):
+                bad(f"empty {name}", row)
+        total = parse_money(cell("Total"))
+        if total is None or total == 0:
+            bad(f'Total "{cell("Total")}" is not an amount', row,
+                "what was paid, like 55.00, $1,320.00 or 450")
+        currency = cell("Currency").upper() or "AUD"
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            bad(f'Currency "{cell("Currency")}" is not a currency code', row,
+                "empty for AUD, or a three-letter code like SEK or USD")
+        gst = parse_money(cell("GST"))
+        if gst is None:
+            bad(f'GST "{cell("GST")}" is not an amount', row,
+                "the GST shown on the receipt, or 0 if none")
+        elif total is not None and gst * 11 > total:
+            bad(f'GST "{cell("GST")}" is more than an eleventh of Total', row,
+                "the GST shown on the receipt, which is at most an eleventh of the total")
+        share = cell("Business %").rstrip("%").strip()
+        pct = Decimal(share) if _PLAIN_NUMBER.fullmatch(share) else None
+        if pct is None or pct > 100:
+            bad(f'Business % "{cell("Business %")}" is not a share from 0 to 100', row,
+                "0 to 100, like 100 or 50%")
+        receipt = cell("Receipt")
+        if receipt:
+            files = receipts.get(receipt.casefold(), [])
+            if not files:
+                bad(f'Receipt "{receipt}" matches no file in Expenses/', row,
+                    "a file name in Expenses/, without its extension")
+            elif len(files) > 1:
+                bad(f'Receipt "{receipt}" matches more than one file in Expenses/: '
+                    f"{', '.join(files)}", row, "one file per receipt")
+        elif gst:
+            bad("no Receipt for an expense with GST", row,
+                "the receipt's file name in Expenses/, without its extension")
+        if len(errors) > problems_before:
+            continue
+
+        rate, rate_day, source = Decimal(1), None, ""
+        if currency != "AUD":
+            try:
+                if (currency, day) not in rates:
+                    rates[(currency, day)] = fetch_rate(currency, day)
+            except (OSError, ValueError, KeyError) as exc:  # no internet, or no such rate
+                bad(f"no {currency} rate for {day.isoformat()} from Frankfurter ({exc})", row,
+                    "a currency code Frankfurter knows, run on a computer that's online")
+                continue
+            (rate, rate_day), source = rates[(currency, day)], FRANKFURTER
+        expense = Expense(day, cell("Supplier"), cell("What"), total, currency, gst, pct,
+                          receipt, cell("Note"), rate, rate_day, source, cents(total * rate),
+                          cents(gst * rate), None, row.line)
+        if expense.key in recorded:
+            bad("this expense may already be recorded, in expenses_ledger.csv", row,
+                "a purchase not recorded yet. If it really is a second one, make its What "
+                "differ in Notion.")
+        elif expense.key in in_paste:
+            bad("this expense is in the paste twice", row)
+        else:
+            in_paste.add(expense.key)
+            expenses.append(expense)
+    return expenses, table.line, pasted if relative_used else None
+
+
+# ---- The BAS ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BasInputs:
+    config: Config
+    ledger: Ledger  # invoices_ledger.csv: the payments behind G1 and 1A
+    book: ExpensesLedger  # expenses_ledger.csv
+    expenses: tuple[Expense, ...]  # pasted this run
+    header: str  # expenses.txt's header row as pasted, to empty it on commit
+    receipts: dict[str, list[str]]  # Expenses/, by name without extension
+    quarters: tuple[Quarter, ...]  # this folder's financial year
+    quarter: Quarter | None  # reported this run
+    no_report: str  # why there's no report this run, when there isn't
+    relative_as_of: date | None = None
+
+
+def load_bas(base: Path, today: date, errors: list[str]) -> BasInputs | None:
+    """Everything the `bas` mode reads, checked; None if anything failed."""
+    for name in ("template/bas.html", "template/invoice.css"):
+        if not (base / name).is_file():
+            errors.append(f"{name} — not found in {base}. Copy the template/ folder in "
+                          "beside bookkeeping.py.")
+    config = load_config(base, today, errors)
+    if config is None:
+        return None
+    year_start = folder_year_start(config.year_dir)
+    if year_start is None:
+        errors.append(f"{config.year_dir.name} — can't tell which financial year this folder "
+                      "is for. Name it like FY26-27.")
+    ledger = load_ledger(base, config, errors)
+    typed_paid, typed_notes, _ = load_marks(config.summary_path, errors)
+    book_path = config.year_dir / "expenses_ledger.csv"
+    book = (parse_expenses_ledger(book_path.read_bytes(), errors) if book_path.exists()
+            else ExpensesLedger((), (), None))
+    if errors:
+        return None
+    # G1 counts payments from the ledger, so one typed but not recorded yet
+    # would be left out without a word.
+    waiting = [c.number for c in typed_changes(ledger, typed_paid, typed_notes)
+               if c.column == PAID_ON]
+    if waiting:
+        errors.append(f"summary.csv — PAID ON for {', '.join(waiting)} isn't in "
+                      "invoices_ledger.csv yet. Run Make invoices and type commit first, so "
+                      "the BAS counts it.")
+        return None
+    receipts = list_receipts(config.year_dir / "Expenses")
+    expenses, header, relative_as_of = load_expenses(base, today, year_start, receipts, book,
+                                                     errors)
+    if errors:
+        return None
+
+    quarters = quarters_of(year_start)
+    ended = [q for q in quarters if q.end < today]
+    quarter, no_report = None, ""
+    if config.gst_from is None:
+        no_report = "No BAS: config.txt has no gst_registered_from."
+    elif not ended:
+        no_report = "No BAS this run: no quarter of this financial year has ended yet."
+    elif ended[-1].end < config.gst_from:
+        no_report = f"No BAS this run: GST registration took effect after {ended[-1].name}."
+    elif (config.year_dir / "BAS" / f"{ended[-1].name}.pdf").exists():
+        no_report = (f"No BAS this run: BAS/{ended[-1].name}.pdf already exists. To redo it "
+                     "before lodging, delete it and run again.")
+    else:
+        quarter = ended[-1]
+    return BasInputs(config, ledger, book, tuple(expenses), header, receipts, quarters,
+                     quarter, no_report, relative_as_of)
+
+
+@dataclass(frozen=True)
+class Sale:
+    number: str
+    client: str
+    paid_on: date
+    total: Decimal  # AUD, before GST
+    gst: Decimal  # AUD
+
+    @property
+    def g1(self) -> Decimal:
+        return self.total + self.gst
+
+
+def sales_paid(ledger: Ledger, config: Config, start: date, end: date) -> list[Sale]:
+    """Invoices issued once registered and paid from `start` to `end`, in AUD.
+
+    GST-free exports count too: G1 is all sales. A SEK invoice counts at its
+    AUD value at its invoice date's rate, as the ledger recorded it.
+    """
+    by_number: dict[str, list[LedgerCharge]] = {}
+    for c in ledger.charges:
+        by_number.setdefault(c.invoice_no, []).append(c)
+    sales = []
+    for number, cs in by_number.items():
+        paid = ledger.paid.get(number)
+        if paid is None or not start <= paid <= end or not config.gst_on(cs[0].invoice_date):
+            continue
+        sales.append(Sale(number, cs[0].client, paid,
+                          sum((c.amount_aud for c in cs), Decimal(0)),
+                          sum((c.gst_aud for c in cs), Decimal(0))))
+    return sorted(sales, key=lambda s: (s.paid_on, s.number))
+
+
+@dataclass(frozen=True)
+class Bas:
+    quarter: Quarter
+    start: date  # the quarter's first day, or the GST date of effect if later
+    sales: tuple[Sale, ...]
+    purchases: tuple[Expense, ...]
+
+    @property
+    def g1(self) -> Decimal:
+        return sum((s.g1 for s in self.sales), Decimal(0))
+
+    @property
+    def gst_1a(self) -> Decimal:
+        return sum((s.gst for s in self.sales), Decimal(0))
+
+    @property
+    def gst_1b(self) -> Decimal:
+        return sum((e.credit for e in self.purchases), Decimal(0))
+
+
+def make_bas(inputs: BasInputs) -> Bas:
+    q, config = inputs.quarter, inputs.config
+    start = max(q.start, config.gst_from)
+    purchases = sorted((e for e in (*inputs.book.expenses, *inputs.expenses)
+                        if start <= e.date <= q.end), key=lambda e: e.date)
+    return Bas(q, start, tuple(sales_paid(inputs.ledger, config, start, q.end)),
+               tuple(purchases))
+
+
+def whole_dollars(amount: Decimal) -> str:
+    """What the ATO's form takes: whole dollars, the cents dropped."""
+    return f"{int(amount):,}"
+
+
+def late_items(inputs: BasInputs) -> list[str]:
+    """Anything dated in a quarter that already has a report but wasn't counted in it.
+
+    An expense recorded after the report was made, or an invoice whose paid
+    date falls in that quarter but wasn't in its G1. Listed for the
+    accountant to decide; never added to a figure.
+    """
+    config = inputs.config
+    if config.gst_from is None:
+        return []
+    latest = {r.quarter: r for r in inputs.book.reports}
+    lines = []
+    for q in inputs.quarters:
+        report = latest.get(q.name)
+        if report is None:
+            continue
+        start = max(q.start, config.gst_from)
+        for s in sales_paid(inputs.ledger, config, start, q.end):
+            if s.number not in report.invoices:
+                lines.append(f"  {q.name}  {s.number}  paid {long_date(s.paid_on)}  "
+                             f"G1 {s.g1:,.2f}  GST {s.gst:,.2f}")
+        for e in (*inputs.book.expenses, *inputs.expenses):
+            if start <= e.date <= q.end and (e.recorded is None or e.recorded > report.recorded):
+                lines.append(f"  {q.name}  {long_date(e.date)}  {e.supplier}  "
+                             f"GST credit {e.credit:,.2f}")
+    return lines
+
+
+def bas_preview(inputs: BasInputs, bas: Bas | None, preview: Path | None) -> list[str]:
+    """What the `bas` run prints before asking for `commit`."""
+    config = inputs.config
+    out = []
+    if inputs.expenses:
+        sw = max(len(e.supplier) for e in inputs.expenses)
+        out.append(f"Expenses to record: {len(inputs.expenses)}")
+        for e in inputs.expenses:
+            line = (f"  {long_date(e.date):<17}  {e.supplier:<{sw}}  A${e.total_aud:>10,.2f}  "
+                    f"GST {e.gst_aud:>8,.2f}  {e.business_pct}%")
+            if e.currency != "AUD":
+                line += (f"  ({e.currency} {e.total:,.2f} at {e.fx_rate} on "
+                         f"{long_date(e.fx_date)})")
+            out.append(line)
+    else:
+        out.append("No expenses in expenses.txt.")
+    named = {e.receipt.casefold() for e in (*inputs.book.expenses, *inputs.expenses)}
+    forgotten = [name for stem, names in inputs.receipts.items() if stem not in named
+                 for name in names]
+    if forgotten:
+        out += ["", "In Expenses/ but named by no expense (forgotten?)",
+                *(f"  {name}" for name in forgotten)]
+    if inputs.relative_as_of is not None:
+        out += ["", "Recent Notion dates (Yesterday, Last Thursday) read as of "
+                    f"{long_date(inputs.relative_as_of)}, the day expenses.txt was saved."]
+
+    if bas is None:
+        out += ["", inputs.no_report]
+    else:
+        out += ["", f"BAS {bas.quarter.name}: {long_date(bas.start)} to "
+                    f"{long_date(bas.quarter.end)}, cash basis",
+                f"  G1  Total sales          ${whole_dollars(bas.g1):>10}   ({bas.g1:,.2f})",
+                f"  1A  GST on sales         ${whole_dollars(bas.gst_1a):>10}   "
+                f"({bas.gst_1a:,.2f})",
+                f"  1B  GST on purchases     ${whole_dollars(bas.gst_1b):>10}   "
+                f"({bas.gst_1b:,.2f})",
+                f"  From {len(bas.sales)} invoice{'s' if len(bas.sales) != 1 else ''} paid and "
+                f"{len(bas.purchases)} expense{'s' if len(bas.purchases) != 1 else ''}."]
+    late = late_items(inputs)
+    if late:
+        out += ["", "Dated in a quarter already reported, and not counted in its BAS. "
+                    "Ask your accountant:", *late]
+    if preview is not None:
+        out += ["", f"The draft report is open in Finder: {preview}"]
+    out += ["", f"On commit, expenses go to {config.year_dir / 'expenses_ledger.csv'}"
+                + (f", and the report to {config.year_dir / 'BAS'}" if bas else "")]
+    return out
+
+
+def bas_pdf(base: Path, bas: Bas, config: Config, today: date, draft: bool) -> bytes:
+    """The quarter's report: the three figures to type in, then what's behind them."""
+    env = template_env(base)
+    html = env.get_template("bas.html").render({
+        "draft": draft,
+        "business": config.raw["business"],
+        "abn": config.raw["tax"].get("abn"),
+        "quarter": bas.quarter.name,
+        "period": f"{long_date(bas.start)} to {long_date(bas.quarter.end)}",
+        "made": long_date(today),
+        "gst_from": long_date(config.gst_from),
+        "figures": [{"label": label, "whole": f"${whole_dollars(amount)}",
+                     "cents": f"{amount:,.2f}"}
+                    for label, amount in (("G1 Total sales", bas.g1),
+                                          ("1A GST on sales", bas.gst_1a),
+                                          ("1B GST on purchases", bas.gst_1b))],
+        "sales": [{"number": s.number, "client": s.client, "paid_on": long_date(s.paid_on),
+                   "total": s.total, "gst": s.gst, "g1": s.g1} for s in bas.sales],
+        "purchases": [{"date": long_date(e.date), "supplier": e.supplier, "what": e.what,
+                       "total": e.total_aud, "gst": e.gst_aud, "pct": e.business_pct,
+                       "credit": e.credit} for e in bas.purchases],
+    })
+    return weasyprint.HTML(string=html, base_url=str(base / "template")).write_pdf()
+
+
+def expense_row(e: Expense, recorded: date) -> list[str]:
+    row = dict.fromkeys(EXPENSE_COLUMNS, "")
+    row.update(row_type="expense", date=e.date.isoformat(), supplier=e.supplier, what=e.what,
+               total=str(e.total), currency=e.currency, gst=str(e.gst),
+               business_pct=str(e.business_pct), receipt=e.receipt, note=e.note,
+               fx_rate=str(e.fx_rate), fx_date=e.fx_date.isoformat() if e.fx_date else "",
+               fx_source=e.fx_source, total_aud=f"{e.total_aud:.2f}",
+               gst_aud=f"{e.gst_aud:.2f}", recorded=recorded.isoformat())
+    return [row[k] for k in EXPENSE_COLUMNS]
+
+
+def report_row(bas: Bas, recorded: date) -> list[str]:
+    row = dict.fromkeys(EXPENSE_COLUMNS, "")
+    row.update(row_type="report", recorded=recorded.isoformat(), quarter=bas.quarter.name,
+               g1=f"{bas.g1:.2f}", gst_1a=f"{bas.gst_1a:.2f}", gst_1b=f"{bas.gst_1b:.2f}",
+               invoices=" ".join(s.number for s in bas.sales))
+    return [row[k] for k in EXPENSE_COLUMNS]
+
+
+def commit_bas(base: Path, inputs: BasInputs, bas: Bas | None, report: bytes | None,
+               today: date) -> list[str]:
+    """Keep the run: the report first, then the expenses ledger, which goes last.
+
+    Returns the problems found before anything is written. If anything fails
+    before the ledger is replaced, the report is removed again.
+    """
+    config = inputs.config
+    book_path = config.year_dir / "expenses_ledger.csv"
+    report_path = config.year_dir / "BAS" / f"{bas.quarter.name}.pdf" if bas else None
+    problems = []
+    current = book_path.read_bytes() if book_path.exists() else None
+    if current != inputs.book.raw:
+        problems.append("expenses_ledger.csv — changed while the draft was open. Run again, so "
+                        "this run is checked against the new version.")
+    if report_path is not None and report_path.exists():
+        problems.append(f"BAS/{report_path.name} — already exists. To redo it before lodging, "
+                        "delete it and run again.")
+    if problems:
+        return problems
+
+    rows = [expense_row(e, today) for e in inputs.expenses]
+    if bas is not None:
+        rows.append(report_row(bas, today))
+    old = inputs.book.raw if inputs.book.raw is not None else csv_text([EXPENSE_COLUMNS]).encode()
+    if not old.endswith(b"\n"):
+        old += b"\n"
+
+    made: list[Path] = []
+    written = None
+    try:
+        if report_path is not None:
+            if not report_path.parent.exists():
+                report_path.parent.mkdir()
+                made.append(report_path.parent)
+            with open(report_path, "xb") as f:
+                written = report_path
+                f.write(report)
+        replace_atomically(book_path, old + csv_text(rows).encode("utf-8"))
+    except BaseException:
+        if written is not None:
+            written.unlink(missing_ok=True)
+        for folder in reversed(made):
+            folder.rmdir()
+        print("\nThe commit did not finish. The report was removed and expenses_ledger.csv is "
+              "unchanged.", file=sys.stderr)
+        raise
+    try:
+        protect(book_path)
+    except OSError as exc:
+        print(f"expenses_ledger.csv: its committed copy could not be saved ({exc}). The next "
+              "commit saves it.", file=sys.stderr)
+
+    print(f"\nexpenses_ledger.csv: {len(inputs.expenses)} expense"
+          f"{'s' if len(inputs.expenses) != 1 else ''} recorded.")
+    if bas is not None:
+        print(f"BAS/{report_path.name}: saved. Type these into the ATO's form: "
+              f"G1 ${whole_dollars(bas.g1)}, 1A ${whole_dollars(bas.gst_1a)}, "
+              f"1B ${whole_dollars(bas.gst_1b)}.")
+    if inputs.expenses:
+        try:
+            replace_atomically(base / "expenses.txt", pipe_table(inputs.header, []))
+            print("expenses.txt: emptied down to its header.")
+        except OSError as exc:
+            print(f"expenses.txt could not be emptied ({exc}). Delete its rows by hand before "
+                  "the next run.", file=sys.stderr)
+    return []
+
+
+def run_bas(base: Path, today: date, ask=input, open_folder=open_in_finder) -> int:
+    """One `bas` run: record the pasted expenses and, once a quarter has ended,
+    make its report. Like an invoices run, nothing is kept until `commit`."""
+    for name in ("invoices_ledger.csv", "expenses_ledger.csv"):
+        if not ledger_unchanged(base.parent / name, ask):
+            return EXIT_REFUSED
+    errors: list[str] = []
+    inputs = load_bas(base, today, errors)
+    if inputs is None:
+        report_errors(errors)
+        return EXIT_REFUSED
+    bas = make_bas(inputs) if inputs.quarter is not None else None
+    if not inputs.expenses and bas is None:
+        print("\n".join(bas_preview(inputs, None, None)[:-2]))
+        print("\nNothing to record. Nothing was written.")
+        return EXIT_DISCARDED
+
+    preview = Path(tempfile.mkdtemp(prefix="bas-preview-"))
+    try:
+        if bas is not None:
+            (preview / f"{bas.quarter.name}.pdf").write_bytes(
+                bas_pdf(base, bas, inputs.config, today, draft=True))
+        print("\n".join(bas_preview(inputs, bas, preview if bas else None)))
+        if bas is not None:
+            open_folder(preview)
+        try:
+            answer = ask("\nType commit to keep them, anything else to discard: ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip() != "commit":
+            print("\nDiscarded. Nothing was written.")
+            return EXIT_DISCARDED
+        report = bas_pdf(base, bas, inputs.config, today, draft=False) if bas else None
+        problems = commit_bas(base, inputs, bas, report, today)
+        if problems:
+            report_errors(problems)
+            return EXIT_REFUSED
+        return EXIT_COMMITTED
+    finally:
+        shutil.rmtree(preview, ignore_errors=True)
+
+
+USAGE = """Usage:
+  uv run bookkeeping.py invoices   make this month's invoices
+  uv run bookkeeping.py bas        record expenses and make the quarter's BAS report"""
+
+
+def main(args: list[str] | None = None) -> int:
+    args = sys.argv[1:] if args is None else args
+    mode = args[0] if len(args) == 1 else None
+    if mode not in ("invoices", "bas"):
+        print(USAGE, file=sys.stderr)
+        return EXIT_REFUSED
+    try:
+        if mode == "invoices":
+            return run(SCRIPT_DIR, date.today())
+        return run_bas(SCRIPT_DIR, date.today())
     except KeyboardInterrupt:  # the preview folder is already gone by now
         print("\nStopped.", file=sys.stderr)
         return 130

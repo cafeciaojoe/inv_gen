@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Double-click in Finder to make this month's invoices.
-# Keep this file next to make_invoices.py: it runs the copy beside itself.
+# Keep this file next to bookkeeping.py: it runs the copy beside itself.
+mode=invoices
 
 # A window opened from Finder may not have Homebrew on its PATH yet.
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -11,7 +12,7 @@ while true; do
   if ! command -v uv >/dev/null; then
     echo "uv is not installed. Install it once with:  brew install uv pango"
   else
-    uv run make_invoices.py
+    uv run bookkeeping.py $mode
   fi
 
   # Wait for r, so a fix in Notion can be pasted and tried again without

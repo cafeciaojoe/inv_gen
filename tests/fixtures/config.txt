@@ -21,20 +21,16 @@ Australia"""
 
 
 [tax]
-# true ONLY once actually registered for GST.
-#   false -> no GST line, invoices headed "Invoice"
-#   true  -> GST line, invoices headed "Tax Invoice"
-# A document headed "tax invoice" while unregistered is a penalty offence.
-gst_registered = false
+# The date your GST registration took effect, as on the ATO's confirmation
+# (not the day you applied); ABN Lookup shows it too. Invoices dated on or
+# after it carry GST and are headed "Tax Invoice", and the BAS leaves out
+# anything before it. Leave it out while unregistered: a document headed
+# "tax invoice" while unregistered is a penalty offence.
+# gst_registered_from = 2026-08-03
 abn = "00 000 000 000"
 
 # The GST rate is fixed at 10% in the script. The ledger stores the GST on
 # every line, so past invoices keep their own figures if the rate changes.
-
-# Registration is compulsory at this turnover over any rolling 12 months.
-# The run warns once turnover reaches turnover_warn_at of the threshold.
-turnover_threshold = 75000
-turnover_warn_at = 0.8
 
 # What to put aside from each invoice, as a share of its amount before GST.
 # summary.csv shows both for every invoice. GST is shown on its own: put all

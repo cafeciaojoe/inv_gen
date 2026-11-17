@@ -3,22 +3,23 @@
 import csv
 import tomllib
 
-import make_invoices
+import bookkeeping
 
 
 def test_weasyprint_finds_pango_and_writes_a_pdf():
-    pdf = make_invoices.weasyprint.HTML(string="<p>ok</p>").write_pdf()
+    pdf = bookkeeping.weasyprint.HTML(string="<p>ok</p>").write_pdf()
     assert pdf.startswith(b"%PDF")
 
 
 def test_fixture_ledger_header_matches_the_brief(fixtures_dir):
-    with open(fixtures_dir / "ledger.csv", newline="") as f:
-        assert next(csv.reader(f)) == make_invoices.LEDGER_COLUMNS
+    with open(fixtures_dir / "invoices_ledger.csv", newline="") as f:
+        assert next(csv.reader(f)) == bookkeeping.LEDGER_COLUMNS
 
 
-def test_fixture_config_is_toml_without_preview_folder(fixtures_dir):
+def test_fixture_config_is_toml_without_retired_settings(fixtures_dir):
     config = tomllib.loads((fixtures_dir / "config.txt").read_text())
     assert "paths" not in config
+    assert not {"gst_registered", "turnover_threshold"} & set(config["tax"])
     assert config["invoicing"]["number_prefix"] == "INV-"
 
 

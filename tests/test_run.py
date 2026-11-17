@@ -4,9 +4,9 @@ from datetime import date
 
 import pytest
 
-import make_invoices
+import bookkeeping
 from conftest import TODAY
-from make_invoices import EXIT_COMMITTED, EXIT_DISCARDED, EXIT_REFUSED, run
+from bookkeeping import EXIT_COMMITTED, EXIT_DISCARDED, EXIT_REFUSED, run
 
 LEDGER_CHARGE = ("charge,INV-0001,{day},Bluegum Theatre Company,,,,,,,Earlier work,fixed,1,"
                  "{aud},{aud},AUD,1,{day},opening,{aud},base,unregistered,,\n")
@@ -40,7 +40,7 @@ def run_with(folder, prompt, today=TODAY):
 @pytest.fixture
 def committed(monkeypatch):
     calls = []
-    monkeypatch.setattr(make_invoices, "commit", lambda *args: calls.append(args))
+    monkeypatch.setattr(bookkeeping, "commit", lambda *args: calls.append(args))
     return calls
 
 
@@ -81,7 +81,7 @@ def test_commit_proceeds_and_preview_is_still_deleted(folder, committed):
 
 def test_refused_run_renders_nothing_and_asks_nothing(folder, monkeypatch, capsys):
     folder.edit("timesheet.txt", "| Supplier quotes | Wave Bench |", "| Supplier quotes | Wave bench |")
-    monkeypatch.setattr(make_invoices.tempfile, "mkdtemp",
+    monkeypatch.setattr(bookkeeping.tempfile, "mkdtemp",
                         lambda **_: pytest.fail("a preview folder was made"))
     prompt = Prompt()
     assert run_with(folder, prompt) == EXIT_REFUSED
@@ -91,14 +91,14 @@ def test_refused_run_renders_nothing_and_asks_nothing(folder, monkeypatch, capsy
 
 def test_a_crash_while_rendering_still_deletes_the_preview(folder, monkeypatch):
     made = []
-    real_mkdtemp = make_invoices.tempfile.mkdtemp
-    monkeypatch.setattr(make_invoices.tempfile, "mkdtemp",
+    real_mkdtemp = bookkeeping.tempfile.mkdtemp
+    monkeypatch.setattr(bookkeeping.tempfile, "mkdtemp",
                         lambda **kw: made.append(real_mkdtemp(**kw)) or made[-1])
-    monkeypatch.setattr(make_invoices, "write_pdf",
+    monkeypatch.setattr(bookkeeping, "write_pdf",
                         lambda *a: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError):
         run_with(folder, Prompt())
-    assert made and not make_invoices.Path(made[0]).exists()
+    assert made and not bookkeeping.Path(made[0]).exists()
 
 
 def test_empty_timesheet_still_offers_the_rate_cards(folder, capsys):
@@ -129,12 +129,12 @@ def test_summary_for_the_fixtures(folder, capsys):
             "  Date               Hours  Project\n"
             "  November 23, 2026      6  Tool Wall\n"
             "  December 2, 2026       7  Tool Wall\n") in out
-    assert "Turnover, last 12 months: A$14,302.50 of A$75,000, including this run\n" in out
-    assert "  ! " not in out.split("Turnover")[1]  # no threshold warning
+    assert ("Invoiced this financial year (2026–27): A$14,302.50 before GST, including "
+            "this run\n") in out
     assert (f"The draft invoices, summary.csv and the rate cards are open in Finder: "
             f"{prompt.preview}\n\n"
-            f"On commit, invoices, summary.csv and ledger.csv go to {folder.path / 'invoices'}\n"
-            ) in out
+            f"On commit, invoices go to {folder.fy / 'Invoices'}, and invoices_ledger.csv and "
+            f"summary.csv to {folder.fy}\n") in out
     assert out.endswith("Discarded. Nothing was written.\n")
 
 
@@ -167,33 +167,19 @@ def test_sections_with_nothing_in_them_are_left_out(folder, capsys):
     assert "Booked weeks" not in out and "Fixed-price hours" not in out
 
 
-# ---- Turnover ---------------------------------------------------------------
+# ---- The year's total --------------------------------------------------------
 
 
-def turnover_line(folder, capsys, aud, day="2026-06-01"):
-    folder.append("invoices/ledger.csv", LEDGER_CHARGE.format(day=day, aud=aud))
+def year_line(folder, capsys, aud, day):
+    folder.append("../invoices_ledger.csv", LEDGER_CHARGE.format(day=day, aud=aud))
     run_with(folder, Prompt())
-    return capsys.readouterr().out.split("Turnover, ")[1].split("\n\nThe draft")[0]
+    return capsys.readouterr().out.split("Invoiced this financial year ")[1].split("\n")[0]
 
 
-def test_turnover_warns_from_80_percent(folder, capsys):
-    line = turnover_line(folder, capsys, "46000.00")
-    assert line == ("last 12 months: A$60,302.50 of A$75,000, including this run\n"
-                    "  ! Past 80% of the GST registration threshold.")
+def test_the_years_total_includes_this_run(folder, capsys):
+    assert year_line(folder, capsys, "1000.00", "2026-08-01") == (
+        "(2026–27): A$15,302.50 before GST, including this run")
 
 
-def test_turnover_over_the_threshold(folder, capsys):
-    line = turnover_line(folder, capsys, "61000.00")
-    assert "Over the GST threshold. Registration is due within 21 days" in line
-
-
-def test_turnover_window_is_twelve_months(folder, capsys):
-    # Exactly a year before the invoice date falls outside the window.
-    line = turnover_line(folder, capsys, "61000.00", day="2026-01-11")
-    assert line.startswith("last 12 months: A$14,302.50 ")
-
-
-def test_no_threshold_warning_once_registered(folder, capsys):
-    folder.edit("config.txt", "gst_registered = false", "gst_registered = true")
-    line = turnover_line(folder, capsys, "61000.00")
-    assert "!" not in line
+def test_last_years_invoices_are_left_out(folder, capsys):
+    assert year_line(folder, capsys, "1000.00", "2026-06-30").startswith("(2026–27): A$14,302.50 ")

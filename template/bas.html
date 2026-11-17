@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BAS {{ quarter }}</title>
+  <link rel="stylesheet" href="invoice.css">
+</head>
+<body>
+  {% if draft %}<div class="watermark" aria-hidden="true">DRAFT</div>{% endif %}
+
+  {# The three simpler-BAS figures first, ready to type into the ATO's form,
+     then the paid invoices and the expenses behind them. #}
+
+  <header class="masthead">
+    <div class="from">
+      <h1>{{ business.trading_name }}</h1>
+      <p>{% if abn %}ABN {{ abn }}{% endif %}</p>
+    </div>
+    <div class="title">
+      <h2 {% if draft %}class="draft"{% endif %}>{% if draft %}Draft BAS{% else %}BAS{% endif %} {{ quarter }}</h2>
+      {% if draft %}<p class="draftnote">Preview only. Not yet recorded.</p>{% endif %}
+      <table class="meta">
+        <tr><th>Period</th><td>{{ period }}</td></tr>
+        <tr><th>Basis</th><td>Cash</td></tr>
+        <tr><th>Made</th><td>{{ made }}</td></tr>
+      </table>
+    </div>
+  </header>
+
+  <table class="charges">
+    <thead>
+      <tr><th class="desc">Label</th><th class="num">To type in</th><th class="num">With cents</th></tr>
+    </thead>
+    <tbody>
+      {% for f in figures %}
+      <tr><td class="desc">{{ f.label }}</td><td class="num">{{ f.whole }}</td><td class="num">{{ f.cents }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <section class="pay">
+    <h3>Sales received (G1 and 1A)</h3>
+    {% if sales %}
+    <table class="charges">
+      <thead>
+        <tr><th class="nowrap">Invoice</th><th class="desc">Client</th><th class="nowrap">Paid on</th>
+            <th class="num">Total</th><th class="num">GST</th><th class="num">G1</th></tr>
+      </thead>
+      <tbody>
+        {% for s in sales %}
+        <tr><td class="nowrap">{{ s.number }}</td><td class="desc">{{ s.client }}</td><td class="nowrap">{{ s.paid_on }}</td>
+            <td class="num">{{ s.total | money }}</td><td class="num">{{ s.gst | money }}</td><td class="num">{{ s.g1 | money }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p>None.</p>{% endif %}
+  </section>
+
+  <section class="pay">
+    <h3>Purchases paid (1B)</h3>
+    {% if purchases %}
+    <table class="charges">
+      <thead>
+        <tr><th class="nowrap">Date paid</th><th class="nowrap">Supplier</th><th class="desc">What</th>
+            <th class="num">Total</th><th class="num">GST</th><th class="num">Business</th><th class="num">1B</th></tr>
+      </thead>
+      <tbody>
+        {% for p in purchases %}
+        <tr><td class="nowrap">{{ p.date }}</td><td class="nowrap">{{ p.supplier }}</td><td class="desc">{{ p.what }}</td>
+            <td class="num">{{ p.total | money }}</td><td class="num">{{ p.gst | money }}</td><td class="num">{{ p.pct }}%</td>
+            <td class="num">{{ p.credit | money }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p>None.</p>{% endif %}
+  </section>
+
+  <p class="paynote">Amounts in AUD. Sales and purchases before {{ gst_from }}, when GST registration took effect, are left out. Figures to type in are whole dollars with the cents dropped.</p>
+</body>
+</html>

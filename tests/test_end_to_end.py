@@ -1,9 +1,9 @@
 """The script run as Joe runs it: its own process, its own folder, real stdin.
 
-The other tests call the code in-process. These copy the dragged-in files
-and the fixtures into a fresh folder (with a space in its name, as pCloud
-paths often have), start make_invoices.py from somewhere else, and type at
-it. A stand-in `open` on PATH records what Finder would have been asked to
+The other tests call the code in-process. These copy the code and the
+fixtures into a fresh financial year's folder (with a space in its name, as
+pCloud paths often have), start bookkeeping.py from somewhere else, and type
+at it. A stand-in `open` on PATH records what Finder would have been asked to
 open, without opening anything.
 """
 
@@ -23,15 +23,19 @@ from conftest import FIXTURES, REPO
 
 @pytest.fixture
 def setup(tmp_path):
-    folder = tmp_path / "invoicing folder"
-    folder.mkdir()
-    for name in ("make_invoices.py", "Make invoices.command"):
-        shutil.copy2(REPO / name, folder / name)  # copy2 keeps the launcher runnable
+    year = tmp_path / "FY 26-27 test"
+    folder = year / "_Bookkeeping"
+    folder.mkdir(parents=True)
+    for name in ("bookkeeping.py", "Make invoices.command", "Do BAS.command"):
+        shutil.copy2(REPO / name, folder / name)  # copy2 keeps the launchers runnable
     shutil.copytree(REPO / "template", folder / "template")
     for f in FIXTURES.iterdir():
-        shutil.copy(f, folder / f.name)
-    (folder / "invoices").mkdir()
-    (folder / "ledger.csv").rename(folder / "invoices" / "ledger.csv")
+        if f.name == "receipts":
+            shutil.copytree(f, year / "Expenses")
+        elif f.name == "invoices_ledger.csv":
+            shutil.copy(f, year / f.name)
+        elif f.is_file():
+            shutil.copy(f, folder / f.name)
     config = folder / "config.txt"
     config.write_text(config.read_text().replace("# invoice_date = 2026-11-30",
                                                  "invoice_date = 2027-01-11"))
@@ -45,12 +49,13 @@ def setup(tmp_path):
 
     class Setup:
         path = folder
+        fy = year
 
         def env(self):
             return {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
 
         def run(self, answer):
-            return subprocess.run([sys.executable, str(folder / "make_invoices.py")],
+            return subprocess.run([sys.executable, str(folder / "bookkeeping.py"), "invoices"],
                                   input=answer, text=True, capture_output=True,
                                   cwd=elsewhere, env=self.env(), timeout=300)
 
@@ -58,8 +63,8 @@ def setup(tmp_path):
             return opened.read_text().splitlines() if opened.exists() else []
 
         def snapshot(self):
-            return {p.relative_to(folder): p.read_bytes()
-                    for p in folder.rglob("*") if p.is_file()}
+            return {p.relative_to(year): p.read_bytes()
+                    for p in year.rglob("*") if p.is_file()}
 
     return Setup()
 
@@ -78,12 +83,15 @@ def test_commit_then_the_same_timesheet_again(setup):
     result = setup.run("commit\n")
     assert result.returncode == 0, result.stderr
     assert "Committed 7 invoices:" in result.stdout
-    assert sorted(p.name for p in (setup.path / "invoices").rglob("*.pdf")) == [
+    assert sorted(p.name for p in (setup.fy / "Invoices").rglob("*.pdf")) == [
         f"INV-000{n}.pdf" for n in range(1, 8)]
-    assert len((setup.path / "invoices" / "ledger.csv").read_text().splitlines()) == 1 + 40
-    assert (setup.path / "invoices" / "summary.csv").read_text().startswith("month,client,")
+    assert len((setup.fy / "invoices_ledger.csv").read_text().splitlines()) == 1 + 40
+    assert (setup.fy / "summary.csv").read_text().startswith("month,client,")
     assert not os.path.exists(setup.opened()[0])
 
+    # Commit empties the timesheet; pasting the same rows again is refused.
+    assert (setup.path / "timesheet.txt").read_text().count("\n") == 2
+    shutil.copy(FIXTURES / "timesheet.txt", setup.path / "timesheet.txt")
     again = setup.run("commit\n")
     assert again.returncode == 1
     assert "this line may already be billed, on INV-0001" in again.stderr
@@ -98,7 +106,7 @@ def test_refused_run_opens_nothing(setup):
     assert 'clients.txt — unknown Tier value "gold"' in result.stderr
     assert result.stderr.rstrip().endswith("Fix it in Notion and paste the table again. "
                                            "Nothing was written.")
-    assert setup.opened() == [] and not list((setup.path / "invoices").rglob("*.pdf"))
+    assert setup.opened() == [] and not list((setup.fy / "Invoices").rglob("*.pdf"))
 
 
 @pytest.mark.skipif(shutil.which("uv") is None and not os.path.exists("/opt/homebrew/bin/uv"),
@@ -109,7 +117,7 @@ def test_double_click_launcher(setup):
                             text=True, capture_output=True, cwd="/", env=setup.env(),
                             timeout=300)
     assert "Committed 7 invoices:" in result.stdout, result.stdout + result.stderr
-    assert (setup.path / "invoices" / "2026-11" / "INV-0003.pdf").exists()
+    assert (setup.fy / "Invoices" / "2026-11" / "INV-0003.pdf").exists()
 
 
 @pytest.mark.skipif(shutil.which("uv") is None and not os.path.exists("/opt/homebrew/bin/uv"),
@@ -172,4 +180,4 @@ def test_launcher_runs_again_on_r_and_exits_on_enter(setup):
             os.kill(pid, signal.SIGHUP)  # what closing the window sends
             os.waitpid(pid, 0)
     assert status == 0  # ended by itself, so closing the window asks nothing
-    assert not list((setup.path / "invoices").rglob("*.pdf"))
+    assert not list((setup.fy / "Invoices").rglob("*.pdf"))

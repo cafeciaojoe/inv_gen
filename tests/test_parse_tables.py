@@ -1,4 +1,4 @@
-from make_invoices import parse_table, split_row
+from bookkeeping import parse_table, split_row
 
 
 def parse(text):

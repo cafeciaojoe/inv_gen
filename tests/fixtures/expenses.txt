@@ -1,0 +1,9 @@
+| Date paid | Supplier | What | Total | Currency | GST | Business % | Receipt | Note |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| September 20, 2026 | Examplemart | PLA filament, 2 rolls | $55.00 |  | $5.00 | 100% | examplemart filament sep |  |
+| October 3, 2026 | Sample Office Supplies | Cutting mat and blades | $132.00 |  | $12.00 | 100% | sample office oct |  |
+| October 15, 2026 | Testtel | Phone plan, October | $66.00 |  | $6.00 | 50% | testtel october | Shared with personal use |
+| October 31, 2026 | Example Bank | Account fee | $5.00 |  | $0.00 | 100% |  |  |
+| November 12, 2026 | Exempel Verktyg AB | Router bits | 450 | SEK | 0 | 100% | exempel verktyg bits | Paid from the SEK account |
+| December 2, 2026 | Example Cloud Inc | Render credits | 20.00 | USD | 0 | 100% | example cloud dec |  |
+| January 5, 2027 | Examplemart | Sandpaper | $22.00 |  | $2.00 | 100% | examplemart sandpaper |  |

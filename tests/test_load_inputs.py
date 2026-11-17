@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from conftest import TODAY
-from make_invoices import COUNTRIES
+from bookkeeping import COUNTRIES
 
 
 def only_error(folder):
@@ -28,7 +28,7 @@ def test_fixtures_load_with_no_errors(folder):
 def test_config_values(folder):
     config = folder.load()[0].config
     assert config.invoice_date == TODAY and not config.invoice_date_set
-    assert config.gst_registered is False
+    assert config.gst_from is None
     assert config.home_currency == "AUD"
     assert config.fx["SEK"].rate == Decimal("0.1450")  # exact, not a float
     assert config.fx["SEK"].as_at == date(2027, 1, 11)
@@ -93,7 +93,7 @@ def test_missing_setting(folder):
 
 
 def test_abn_required_once_registered(folder):
-    folder.edit("config.txt", "gst_registered = false", "gst_registered = true")
+    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
     folder.edit("config.txt", 'abn = "00 000 000 000"', "")
     assert only_error(folder) == "config.txt — missing abn under [tax]"
 
@@ -260,20 +260,37 @@ def test_unknown_setting_is_refused(folder):
         "config.txt — payment_term under [invoicing] is not a setting the script knows")
 
 
-def test_old_paths_section_is_refused_with_a_reason(folder):
-    folder.append("config.txt", '\n[paths]\npreview_folder = "~/invoice-preview"\n')
-    assert only_error(folder).startswith("config.txt — preview_folder under [paths] is no "
-                                         "longer used")
+def test_paths_section_is_refused_with_a_reason(folder):
+    folder.append("config.txt", '\n[paths]\ninvoices = "~/Documents/Invoices"\n')
+    assert only_error(folder).startswith("config.txt — [paths] is no longer used: invoices, "
+                                         "the ledgers and summary.csv live in the financial "
+                                         "year's folder")
 
 
-def test_invoices_folder_whose_parent_is_missing_is_refused(folder):
-    folder.append("config.txt", '\n[paths]\ninvoices = "/no/such/place/Invoices"\n')
-    assert only_error(folder).startswith('config.txt — invoices under [paths] is '
-                                         '"/no/such/place/Invoices", but /no/such/place')
+@pytest.mark.parametrize("line, says", [
+    ("gst_registered = true", "gst_registered under [tax] is no longer used: put the date "
+                              "your GST registration took effect instead"),
+    ("turnover_threshold = 75000", "turnover_threshold under [tax] is no longer used, since "
+                                   "GST registration doesn't lapse"),
+    ("turnover_warn_at = 0.8", "turnover_warn_at under [tax] is no longer used"),
+])
+def test_retired_settings_are_refused_with_what_to_do(folder, line, says):
+    folder.edit("config.txt", 'abn = "00 000 000 000"', f'abn = "00 000 000 000"\n{line}')
+    assert only_error(folder).startswith(f"config.txt — {says}")
 
 
-def test_invoices_folder_defaults_beside_the_script(folder):
-    assert folder.load()[0].config.invoices_dir == folder.path / "invoices"
+def test_everything_is_found_from_the_code_folders_parent(folder):
+    config = folder.load()[0].config
+    assert (config.year_dir, config.invoices_dir, config.ledger_path, config.summary_path) == (
+        folder.fy, folder.fy / "Invoices", folder.fy / "invoices_ledger.csv",
+        folder.fy / "summary.csv")
+
+
+def test_gst_applies_from_its_date_of_effect(folder):
+    folder.edit("config.txt", "# gst_registered_from = 2026-08-03",
+                "gst_registered_from = 2026-08-03")
+    config = folder.load()[0].config
+    assert not config.gst_on(date(2026, 8, 2)) and config.gst_on(date(2026, 8, 3))
 
 
 def test_hours_settings_can_flip(folder):
@@ -301,7 +318,7 @@ CHARGE_ROW = ("charge,INV-0003,2026-08-31,Bluegum Theatre Company,,,,,,PO BT-000
 
 
 def test_ledger_rows_are_read(folder):
-    folder.append("invoices/ledger.csv", WORK_ROW + "\n" + CHARGE_ROW + "\n")
+    folder.append("../invoices_ledger.csv", WORK_ROW + "\n" + CHARGE_ROW + "\n")
     ledger = folder.load()[0].ledger
     assert ledger.work[0].date == date(2026, 8, 20) and ledger.work[0].hours == 2
     assert ledger.charges[0].amount_aud == Decimal("240.00")
@@ -309,16 +326,16 @@ def test_ledger_rows_are_read(folder):
 
 
 def test_missing_ledger_is_a_first_run(folder):
-    (folder.path / "invoices" / "ledger.csv").unlink()
+    (folder.fy / "invoices_ledger.csv").unlink()
     inputs, errors = folder.load()
     assert errors == [] and inputs.ledger.work == ()
 
 
 def test_ledger_with_wrong_header(folder):
-    (folder.path / "invoices" / "ledger.csv").write_text("row_type,invoice_no\n")
-    assert only_error(folder).startswith("ledger.csv — the header row doesn't match")
+    (folder.fy / "invoices_ledger.csv").write_text("row_type,invoice_no\n")
+    assert only_error(folder).startswith("invoices_ledger.csv — the header row doesn't match")
 
 
 def test_ledger_bad_row_names_its_line(folder):
-    folder.append("invoices/ledger.csv", WORK_ROW.replace("2026-08-20", "20/08/2026") + "\n")
-    assert only_error(folder).startswith("ledger.csv — line 2:")
+    folder.append("../invoices_ledger.csv", WORK_ROW.replace("2026-08-20", "20/08/2026") + "\n")
+    assert only_error(folder).startswith("invoices_ledger.csv — line 2:")

@@ -9,7 +9,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
 
 import pytest
 
-from make_invoices import cents, compute
+from bookkeeping import cents, compute
 
 D = Decimal
 
@@ -154,7 +154,7 @@ def test_not_registered_means_no_gst(invoices):
 
 
 def test_registered_domestic_and_export(folder):
-    folder.edit("config.txt", "gst_registered = false", "gst_registered = true")
+    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
     invoices = {i.number: i for i in batch_of(folder).invoices}
     dom = invoices["INV-0003"]
     assert dom.gst_treatment == "domestic"
@@ -165,14 +165,14 @@ def test_registered_domestic_and_export(folder):
 
 
 def test_gst_rounds_per_line(folder):
-    folder.edit("config.txt", "gst_registered = false", "gst_registered = true")
+    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
     inv = next(i for i in batch_of(folder).invoices if i.number == "INV-0002")
     # 10% of 45.00 and 67.50 is 4.50 and 6.75; of 600 it's 60.
     assert [l.gst for l in inv.lines] == [D("60.00"), D("4.50"), D("6.75")]
 
 
 def test_numbering_continues_from_the_ledger(folder):
-    folder.append("invoices/ledger.csv",
+    folder.append("../invoices_ledger.csv",
                   "charge,INV-0041,2026-08-31,Bluegum Theatre Company,,,,,,,Opening balance,"
                   "fixed,1,500.00,500.00,AUD,1,2026-08-31,opening,500.00,base,unregistered,,\n")
     assert batch_of(folder).invoices[0].number == "INV-0042"
@@ -185,14 +185,14 @@ OPENING = ("charge,{number},2026-08-31,Bluegum Theatre Company,,,,,,,Opening bal
 def test_numbers_from_an_earlier_numbering_are_kept_and_skipped(folder):
     folder.edit("config.txt", "number_padding = 4\n",
                 'number_padding = 4\nearlier_prefixes = ["2026-"]\n')
-    folder.append("invoices/ledger.csv", OPENING.format(number="2026-041"))
+    folder.append("../invoices_ledger.csv", OPENING.format(number="2026-041"))
     assert batch_of(folder).invoices[0].number == "INV-0001"
 
 
 def test_a_number_from_an_unnamed_numbering_is_refused(folder):
-    folder.append("invoices/ledger.csv", OPENING.format(number="2026-041"))
+    folder.append("../invoices_ledger.csv", OPENING.format(number="2026-041"))
     _, errors = folder.check()
-    assert errors == ['ledger.csv — invoice number "2026-041" is not number_prefix "INV-" '
+    assert errors == ['invoices_ledger.csv — invoice number "2026-041" is not number_prefix "INV-" '
                       "followed by digits. If it is from an earlier numbering, add that prefix "
                       "to earlier_prefixes under [invoicing] in config.txt"]
 
@@ -203,16 +203,16 @@ def test_a_new_prefix_carries_on_from_its_own_highest(folder):
     folder.edit("config.txt", 'number_prefix = "INV-"', 'number_prefix = "INV-2526"')
     folder.edit("config.txt", "number_padding = 4\n",
                 'number_padding = 2\nearlier_prefixes = ["INV-"]\n')
-    folder.append("invoices/ledger.csv", OPENING.format(number="INV-0041"))
-    folder.append("invoices/ledger.csv", OPENING.format(number="INV-252601"))
+    folder.append("../invoices_ledger.csv", OPENING.format(number="INV-0041"))
+    folder.append("../invoices_ledger.csv", OPENING.format(number="INV-252601"))
     assert [i.number for i in batch_of(folder).invoices][:2] == ["INV-252602", "INV-252603"]
 
 
 @pytest.mark.parametrize("number", ["INV-00O4", "INV0041", "Inv-0041"])
 def test_a_typo_in_a_number_is_refused(folder, number):
-    folder.append("invoices/ledger.csv", OPENING.format(number=number))
+    folder.append("../invoices_ledger.csv", OPENING.format(number=number))
     _, errors = folder.check()
-    assert len(errors) == 1 and errors[0].startswith(f'ledger.csv — invoice number "{number}" '
+    assert len(errors) == 1 and errors[0].startswith(f'invoices_ledger.csv — invoice number "{number}" '
                                                      'is not number_prefix "INV-"')
 
 

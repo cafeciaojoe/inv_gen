@@ -8,7 +8,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-import make_invoices  # noqa: E402  (needs the path above)
+import bookkeeping  # noqa: E402  (needs the path above)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TODAY = date(2027, 1, 11)  # after the fixtures' last row, and the SEK as_at date
@@ -21,32 +21,43 @@ def fixtures_dir() -> Path:
 
 @pytest.fixture
 def folder(tmp_path):
-    """A copy of the fixtures that a test can break, with ways to load it."""
+    """A financial year's folder made from the fixtures, which a test can break.
+
+    `path` is the code folder, _Bookkeeping, where the pasted files and
+    config.txt live; `fy` is the year's folder above it, which holds the
+    ledgers, summary.csv, Invoices/ and Expenses/.
+    """
+    fy = tmp_path / "FY26-27"
+    code = fy / "_Bookkeeping"
+    code.mkdir(parents=True)
     for f in FIXTURES.iterdir():
-        shutil.copy(f, tmp_path / f.name)
-    # The ledger lives in the invoices folder, which is invoices/ by default.
-    (tmp_path / "invoices").mkdir()
-    (tmp_path / "ledger.csv").rename(tmp_path / "invoices" / "ledger.csv")
-    shutil.copytree(REPO / "template", tmp_path / "template")
+        if f.name == "receipts":
+            shutil.copytree(f, fy / "Expenses")
+        elif f.name == "invoices_ledger.csv":
+            shutil.copy(f, fy / f.name)
+        elif f.is_file():
+            shutil.copy(f, code / f.name)
+    shutil.copytree(REPO / "template", code / "template")
 
     class Folder:
-        path = tmp_path
+        path = code
 
         def edit(self, name, old, new):
-            text = (tmp_path / name).read_text()
+            text = (code / name).read_text()
             assert old in text, f"{old!r} not in {name}"
-            (tmp_path / name).write_text(text.replace(old, new))
+            (code / name).write_text(text.replace(old, new))
 
         def append(self, name, text):
-            with open(tmp_path / name, "a") as f:
+            with open(code / name, "a") as f:
                 f.write(text)
 
         def load(self, today=TODAY):
             errors = []
-            return make_invoices.load_inputs(tmp_path, today, errors), errors
+            return bookkeeping.load_inputs(code, today, errors), errors
 
         def check(self, today=TODAY):
             errors = []
-            return make_invoices.check_inputs(tmp_path, today, errors), errors
+            return bookkeeping.check_inputs(code, today, errors), errors
 
+    Folder.fy = fy
     return Folder()
