@@ -102,7 +102,7 @@ def test_fixed_price_hours_are_kept_in_the_ledger(folder):
 
 
 def test_gst_columns_once_registered(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
+    folder.register()
     commit_run(folder)
     rows = [r for r in ledger(folder) if r["row_type"] == "charge"]
     dom = [r for r in rows if r["invoice_no"] == "INV-0003"]
@@ -135,6 +135,8 @@ def test_summary_csv(folder):
         "\n"
         "Financial year 2026\u201327 to date,,,,147.75,2602.50,2200.00,6000.00,3500.00,14302.50,,"
         "4290.75,1430.25,8581.50,,\n"
+        "Last 12 months to 2027-01-11 (GST turnover) — this year's ledger only,,,,,,,,,"
+        "14302.50,,,,,,\n"
     )
 
 
@@ -153,7 +155,9 @@ def test_financial_year_leaves_out_last_years_months(folder):
     rows = summary_table(folder)
     assert (rows[0]["month"], rows[0]["invoice"], rows[0]["invoice total"]) == (
         "2026-06", "INV-000", "1000.00")
-    assert rows[-1]["month"].startswith("Financial year") and rows[-1]["invoice total"] == "14302.50"
+    assert rows[-2]["month"].startswith("Financial year") and rows[-2]["invoice total"] == "14302.50"
+    # The 12 months that count for GST registration reach back past 1 July.
+    assert rows[-1]["month"].startswith("Last 12 months") and rows[-1]["invoice total"] == "15302.50"
 
 
 def test_everything_goes_in_the_year_folder(folder, capsys):

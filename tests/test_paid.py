@@ -196,8 +196,7 @@ def test_a_summary_edited_while_the_drafts_are_open_is_kept(folder, capsys):
 
 
 def test_gst_is_shown_and_owed_includes_it(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03",
-                "gst_registered_from = 2026-08-03")
+    folder.register()
     commit_run(folder)
     rows = by_invoice(folder)
     assert rows["INV-0001"]["GST"] == "39.00"

@@ -136,7 +136,8 @@ across a month end is charged on the invoice for the month it ends in.
 
 The tags print on page 1 of the invoice, so a fixed-price tag can name the payment:
 `Lantern design (50% payment)`, then `Lantern design (100% payment)` for the next
-one. A fixed-price payment with no hours of its own takes `0` in Hours.
+one. A fixed-price row with no hours of its own, such as a payment or hardware
+charged at cost, can leave Hours empty. Every other row needs a number in Hours.
 
 Fixed-price rows without an amount, logged between payments, go on page 2 of the
 client's invoice in the same run, even if they're from earlier months. If a client
@@ -167,7 +168,7 @@ The usual ones:
 | no column starts with "Amount" | Add an Amount column to your Notion timesheet (see [The timesheet](#the-timesheet)). |
 | … row has no tag | Every week rate and fixed price row needs a tag; it prints on the invoice. |
 | Date "Tomorrow" is a future date | Work can't be dated in the future. Fix the date in Notion. |
-| Hours "-" is not a number | Hours must be a number. For a fixed-price payment with no hours, put `0`. |
+| Hours "-" is not a number | Hours must be a number, like `3` or `0`. Only a fixed-price row can leave it empty. |
 | unknown Project value | The project isn't in Active Projects in your Clients table. Add it, or fix the spelling. |
 | this line may already be billed | You pasted a row that's already in the ledger. Leave it out. If it really is new work, make its Task text different. |
 | week rate tag … was already billed | That week was invoiced before. If these are new days of an unfinished week, a week can only be billed once: paste a booked week once it's finished. |
@@ -211,9 +212,12 @@ every invoices commit. Each invoice is a row, grouped by the month it covers, wi
 
 Because each invoice has its own figures, a late payment can be handled on its own
 when it arrives. Each month ends with a Total row adding up the same columns, then a
-blank line, and the financial year to date is at the bottom. The summary is for
-reading: the totals share columns with the invoices, so adding up a whole column in
-an editor counts them twice.
+blank line. At the bottom are the financial year to date and the last 12 months, by
+invoice date, which is what GST registration is measured on. The last 12 months
+reach back into last year's ledger when last year's folder is beside this one;
+otherwise the row says it's this year's only. The summary is for reading: the totals
+share columns with the invoices, so adding up a whole column in an editor counts them
+twice.
 
 **Typing in it.** Open `summary.csv` in an editor that saves CSV as it is, such as
 Modern CSV, rather than Numbers: Numbers saves a separate `.numbers` file and leaves
@@ -370,9 +374,9 @@ If you used the script before it became `bookkeeping.py`:
 2. Rename `ledger.csv` to `invoices_ledger.csv` and move it into the year's folder.
    Move `summary.csv` there too, and the month folders into `Invoices/`.
 3. In `config.txt`: delete the `[paths]` section, delete `turnover_threshold` and
-   `turnover_warn_at`, and replace `gst_registered = true` with
-   `gst_registered_from = ` and the date your registration took effect (ABN Lookup
-   shows it). The run says which of these is still there.
+   `turnover_warn_at`, and under `gst_registered = true` add `gst_registered_from = `
+   and the date your registration took effect (ABN Lookup shows it). The run says
+   which of these is still there.
 
 The first invoices commit records the `paid on` dates and `set aside` notes from
 your old summary in the ledger.
@@ -420,11 +424,24 @@ and run: the preview opens with just the rate cards.
 
 ## GST
 
-Once you're registered, set `gst_registered_from` under `[tax]` in `config.txt` to
-the date your registration took effect (on the ATO's confirmation, or in ABN Lookup)
-and check that your ABN is filled in. Invoices dated from then on say "Tax Invoice"
-and add GST: 10% for Australian clients, and "GST-free export" for clients abroad.
-Drafts always say "Draft Invoice". The BAS leaves out anything before that date.
+Two lines under `[tax]` in `config.txt`:
+
+```toml
+gst_registered = true             # the switch: false leaves GST off new invoices
+gst_registered_from = 2026-08-03  # the date it took effect, for the BAS
+```
+
+With the switch on, invoices dated from that date say "Tax Invoice" and add GST:
+10% for Australian clients, and "GST-free export" for clients abroad. Check that your
+ABN is filled in. The date is on the ATO's confirmation, or in ABN Lookup. The BAS
+leaves out anything before it. Drafts always say "Draft Invoice".
+
+Turn the switch off if you cancel your registration: new invoices then carry no GST
+and say "Invoice", and the BAS mode records expenses but makes no reports. Invoices
+already issued keep the GST they were issued with. Registration is required once your
+GST turnover reaches $75,000 over 12 months; the last row of `summary.csv` shows your
+last 12 months. There's no warning: whether to register is up to you and your
+accountant. The final BAS when you cancel is one to do with your accountant.
 
 ## Troubleshooting
 

@@ -289,7 +289,8 @@ class Config:
     raw: dict  # the whole file, for the template's business/tax/payment blocks
     invoice_date: date
     invoice_date_set: bool  # True when [invoicing] invoice_date overrode today
-    gst_from: date | None  # the GST date of effect; None while unregistered
+    gst_registered: bool  # the switch: False leaves GST off new invoices
+    gst_from: date | None  # the GST date of effect; needed while registered
     tax_set_aside: Decimal  # share of each invoice, ex GST, to put aside for tax
     super_rate: Decimal  # share of each invoice, ex GST, to move into super
     home_currency: str
@@ -309,7 +310,7 @@ class Config:
 
     def gst_on(self, day: date) -> bool:
         """Registered for GST on `day`: on or after the date of effect."""
-        return self.gst_from is not None and day >= self.gst_from
+        return self.gst_registered and self.gst_from is not None and day >= self.gst_from
 
     @property
     def invoices_dir(self) -> Path:
@@ -342,7 +343,7 @@ _KINDS = {
 # ignored, because ignoring one silently falls back to a default.
 SETTINGS = {
     "business": {"trading_name", "contact_name", "email", "phone", "address"},
-    "tax": {"gst_registered_from", "abn", "tax_set_aside", "super_rate"},
+    "tax": {"gst_registered", "gst_registered_from", "abn", "tax_set_aside", "super_rate"},
     "currency": {"home", "source"},
     "invoicing": {"invoice_date", "number_prefix", "number_padding", "earlier_prefixes",
                   "payment_terms_days", "show_fixed_price_hours", "show_week_rate_hours"},
@@ -351,9 +352,6 @@ SETTINGS = {
 # Settings from earlier versions, refused with what to do instead rather than
 # as unknown, since a config.txt carried over from last year will have them.
 RETIRED = {
-    ("tax", "gst_registered"): "is no longer used: put the date your GST registration took "
-        "effect instead, as gst_registered_from = 2026-08-03 under [tax], or leave it out "
-        "while unregistered. Then delete gst_registered.",
     ("tax", "turnover_threshold"): "is no longer used, since GST registration doesn't lapse. "
         "Delete that line.",
     ("tax", "turnover_warn_at"): "is no longer used, since GST registration doesn't lapse. "
@@ -439,9 +437,12 @@ def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
     for key in ("trading_name", "address", "email"):
         setting("business", key, "text")
 
+    # The switch decides whether new invoices carry GST. The date stays beside
+    # it, so invoices from before it never do and the BAS knows where to start.
+    gst_registered = setting("tax", "gst_registered", "true or false")
     gst_from = setting("tax", "gst_registered_from", "a date like 2026-11-30, without quotes",
-                       required=False)
-    if gst_from is not None:
+                       required=bool(gst_registered))
+    if gst_registered:
         setting("tax", "abn", "text")
     shares = {key: setting("tax", key, "a number") for key in ("tax_set_aside", "super_rate")}
     for key, share in shares.items():
@@ -495,6 +496,7 @@ def load_config(base: Path, today: date, errors: list[str]) -> Config | None:
         raw=raw,
         invoice_date=override or today,
         invoice_date_set=override is not None,
+        gst_registered=gst_registered,
         gst_from=gst_from,
         tax_set_aside=Decimal(shares["tax_set_aside"]),
         super_rate=Decimal(shares["super_rate"]),
@@ -759,9 +761,15 @@ def load_timesheet(base: Path, errors: list[str]) -> tuple[list[Entry], str, dat
             else:
                 date_text, relative_used = cell("Date"), True
 
+        billing = cell("Billing type").casefold()
         hours = None
-        if not _PLAIN_NUMBER.fullmatch(cell("Hours")):
-            bad(f'Hours "{cell("Hours")}" is not a number', row, "hours like 3, 1.25 or 0")
+        if not cell("Hours") and billing == "fixed price":
+            # A payment or a purchase with no hours of its own. Elsewhere an
+            # empty Hours is refused: on an hourly row it would undercharge.
+            hours = Decimal(0)
+        elif not _PLAIN_NUMBER.fullmatch(cell("Hours")):
+            bad(f'Hours "{cell("Hours")}" is not a number', row,
+                "hours like 3, 1.25 or 0; empty only on a fixed-price row")
         elif (Decimal(cell("Hours")) * 4) % 1:
             bad(f'Hours "{cell("Hours")}" is not on the quarter hour', row,
                 "whole multiples of 0.25, like 1, 1.25, 1.5 or 1.75")
@@ -773,7 +781,6 @@ def load_timesheet(base: Path, errors: list[str]) -> tuple[list[Entry], str, dat
         if not cell("Project"):
             bad("empty Project", row)
 
-        billing = cell("Billing type").casefold()
         tag, typed_amount = cell("Week rate tag"), cell("Amount")
         amount = None
         if billing not in BILLING_TYPES:
@@ -974,6 +981,19 @@ def carry_forward(config: Config, errors: list[str]) -> tuple[str | None, list[l
     return folder.name, rows
 
 
+def last_years_invoices(config: Config) -> tuple[LedgerCharge, ...] | None:
+    """Last year's charges, for the summary's last 12 months, which cross the
+    turn of the year. Read only; None if last year's folder or ledger isn't
+    there or can't be read. Its carried rows are left out: they're copies."""
+    folder = previous_year_dir(config.year_dir)
+    path = folder / "invoices_ledger.csv" if folder is not None else None
+    if path is None or not path.exists():
+        return None
+    found: list[str] = []
+    last = parse_ledger(path.read_bytes(), found)
+    return None if found else tuple(c for c in last.charges if not c.carried)
+
+
 # ---- summary.csv: what you type into it -------------------------------------
 
 # The two columns typed into summary.csv, found by header ignoring capitals and
@@ -1107,6 +1127,9 @@ class Inputs:
     # folder's name and the rows commit writes first. Already in `ledger`.
     carried_from: str | None = None
     carried: tuple[list[str], ...] = ()
+    # Last year's invoices, read only for the summary's last 12 months; None
+    # when last year's folder isn't beside this one or its ledger can't be read.
+    last_year: tuple[LedgerCharge, ...] | None = None
 
 
 def load_inputs(base: Path, today: date, errors: list[str]) -> Inputs | None:
@@ -1146,7 +1169,8 @@ def load_inputs(base: Path, today: date, errors: list[str]) -> Inputs | None:
             paid.pop(c.number, None)
     return Inputs(config, tuple(clients), rates, tuple(entries), ledger, header, relative_as_of,
                   paid=paid, summary_raw=summary_raw, set_aside=notes, changes=tuple(changes),
-                  carried_from=carried_from if carried else None, carried=tuple(carried))
+                  carried_from=carried_from if carried else None, carried=tuple(carried),
+                  last_year=last_years_invoices(config))
 
 
 # ---- Cross-file checks ------------------------------------------------------
@@ -1780,6 +1804,13 @@ def rate_card_pages(base: Path, inputs: Inputs, today: date) -> dict[str, str]:
 # ---- The preview summary ----------------------------------------------------
 
 
+def year_before(d: date) -> date:
+    try:
+        return d.replace(year=d.year - 1)
+    except ValueError:  # 29 February
+        return d.replace(year=d.year - 1, day=28)
+
+
 def year_to_date(ledger: Ledger, batch: Batch | None, end: date) -> Decimal:
     """Invoiced this financial year up to `end`'s month, in AUD before GST.
 
@@ -2118,7 +2149,8 @@ class SummaryInvoice:
     to_super: Decimal  # to move into super, from the total ex GST
 
 
-def summary_rows(ledger: Ledger, config: Config) -> list[list[str]]:
+def summary_rows(ledger: Ledger, config: Config,
+                 last_year: tuple[LedgerCharge, ...] | None = None) -> list[list[str]]:
     """summary.csv: every invoice, grouped by the month it covers, all in AUD.
 
     It is for reading, not for sums, and is built from the ledger alone. Each
@@ -2130,8 +2162,10 @@ def summary_rows(ledger: Ledger, config: Config) -> list[list[str]]:
     paid on top of it is the ATO's. Last, at the far right, the two columns
     typed in by hand, PAID ON and SET ASIDE, as the ledger now records them.
     Each month ends with a Total row adding up the same columns, then a blank
-    row. Last comes the financial year to date, in the same columns, as of
-    the run's invoice date.
+    row. Then the financial year to date, in the same columns, and last the
+    invoices of the 12 months up to the run's invoice date, by invoice date,
+    which is what GST registration is measured on. Those can reach back
+    into last year, so `last_year` is last year's ledger, when it's to hand.
     """
     end = config.invoice_date
     hours: dict[str, Decimal] = {}
@@ -2199,6 +2233,17 @@ def summary_rows(ledger: Ledger, config: Config) -> list[list[str]]:
     this_year = [i for i in invoices if f"{fy:%Y-%m}" <= i.month <= f"{end:%Y-%m}"]
     label = f"Financial year {fy.year}–{(fy.year + 1) % 100:02d} to date"
     out.append([label, "", "", "", *figures(this_year), salary(this_year), "", ""])
+    # Carried invoices are left out: last year's own copies are in `last_year`.
+    start = year_before(end)
+    window = sum((c.amount_aud for c in (*(c for c in ledger.charges if not c.carried),
+                                          *(last_year or ()))
+                  if start < c.invoice_date <= end), Decimal(0))
+    rolling = [""] * len(header)
+    rolling[0] = f"Last 12 months to {end.isoformat()} (GST turnover)"
+    if last_year is None:
+        rolling[0] += " — this year's ledger only"
+    rolling[header.index("invoice total")] = f"{window:.2f}"
+    out.append(rolling)
     return out
 
 
@@ -2235,7 +2280,7 @@ def change_rows(inputs: Inputs) -> list[list[str]]:
 def summary_after(inputs: Inputs, batch: Batch) -> bytes:
     """summary.csv as it will be after this commit, built for the preview."""
     new_ledger, _ = appended_ledger(inputs, batch)
-    rows = summary_rows(parse_ledger(new_ledger, []), inputs.config)
+    rows = summary_rows(parse_ledger(new_ledger, []), inputs.config, inputs.last_year)
     return csv_text(rows).encode("utf-8")
 
 
@@ -2791,8 +2836,8 @@ def load_bas(base: Path, today: date, errors: list[str]) -> BasInputs | None:
     quarters = quarters_of(year_start)
     ended = [q for q in quarters if q.end < today]
     quarter, no_report = None, ""
-    if config.gst_from is None:
-        no_report = "No BAS: config.txt has no gst_registered_from."
+    if not config.gst_registered:
+        no_report = "No BAS: gst_registered is false in config.txt."
     elif not ended:
         no_report = "No BAS this run: no quarter of this financial year has ended yet."
     elif ended[-1].end < config.gst_from:

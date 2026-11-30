@@ -28,7 +28,7 @@ def test_fixtures_load_with_no_errors(folder):
 def test_config_values(folder):
     config = folder.load()[0].config
     assert config.invoice_date == TODAY and not config.invoice_date_set
-    assert config.gst_from is None
+    assert config.gst_registered is False and config.gst_from is None
     assert config.home_currency == "AUD"
     assert config.fx["SEK"].rate == Decimal("0.1450")  # exact, not a float
     assert config.fx["SEK"].as_at == date(2027, 1, 11)
@@ -93,7 +93,7 @@ def test_missing_setting(folder):
 
 
 def test_abn_required_once_registered(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
+    folder.register()
     folder.edit("config.txt", 'abn = "00 000 000 000"', "")
     assert only_error(folder) == "config.txt — missing abn under [tax]"
 
@@ -200,6 +200,8 @@ def test_unknown_tier_in_rates(folder):
      'Hours "1.1" is not on the quarter hour'),
     ("| September 7, 2026 | 2 |", "| September 7, 2026 | two |", 'Hours "two" is not a number'),
     ("| September 7, 2026 | 2 |", "| September 7, 2026 | -2 |", 'Hours "-2" is not a number'),
+    # Empty Hours on an hourly row would undercharge, so only fixed price may have it.
+    ("| September 7, 2026 | 2 |", "| September 7, 2026 |  |", 'Hours "" is not a number'),
     ("| Lantern concept sketches |", "|  |", "empty Task"),
     ("| Supplier quotes | Wave Bench |  |", "| Supplier quotes | Wave Bench | weekly |",
      'unknown Billing type value "weekly"'),
@@ -227,6 +229,16 @@ def test_zero_hours_and_comma_amounts_are_fine(folder):
     entries = folder.load()[0].entries
     assert any(e.hours == 0 for e in entries)
     assert any(e.amount == Decimal("2000.00") for e in entries)
+
+
+def test_empty_hours_on_a_fixed_price_row_is_0(folder):
+    # A purchase charged at cost, with no hours of its own.
+    folder.append("timesheet.txt", "| November 6, 2026 |  | Hardware: screws and straps | "
+                                   "Tool Wall | Fixed price | Hardware | 79.32 |\n")
+    inputs, errors = folder.check()
+    assert errors == []
+    row = next(e for e in inputs.entries if e.tag == "Hardware")
+    assert (row.hours, row.amount) == (Decimal(0), Decimal("79.32"))
 
 
 def test_old_layout_without_an_amount_column_is_refused(folder):
@@ -268,8 +280,6 @@ def test_paths_section_is_refused_with_a_reason(folder):
 
 
 @pytest.mark.parametrize("line, says", [
-    ("gst_registered = true", "gst_registered under [tax] is no longer used: put the date "
-                              "your GST registration took effect instead"),
     ("turnover_threshold = 75000", "turnover_threshold under [tax] is no longer used, since "
                                    "GST registration doesn't lapse"),
     ("turnover_warn_at = 0.8", "turnover_warn_at under [tax] is no longer used"),
@@ -287,10 +297,20 @@ def test_everything_is_found_from_the_code_folders_parent(folder):
 
 
 def test_gst_applies_from_its_date_of_effect(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03",
-                "gst_registered_from = 2026-08-03")
+    folder.register()
     config = folder.load()[0].config
     assert not config.gst_on(date(2026, 8, 2)) and config.gst_on(date(2026, 8, 3))
+
+
+def test_the_switch_turned_off_leaves_gst_off_whatever_the_date(folder):
+    folder.register()
+    folder.edit("config.txt", "gst_registered = true", "gst_registered = false")
+    assert not folder.load()[0].config.gst_on(date(2027, 1, 11))
+
+
+def test_registered_needs_its_date_of_effect(folder):
+    folder.edit("config.txt", "gst_registered = false", "gst_registered = true")
+    assert only_error(folder) == "config.txt — missing gst_registered_from under [tax]"
 
 
 def test_hours_settings_can_flip(folder):

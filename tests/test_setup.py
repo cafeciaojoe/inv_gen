@@ -19,7 +19,8 @@ def test_fixture_ledger_header_matches_the_brief(fixtures_dir):
 def test_fixture_config_is_toml_without_retired_settings(fixtures_dir):
     config = tomllib.loads((fixtures_dir / "config.txt").read_text())
     assert "paths" not in config
-    assert not {"gst_registered", "turnover_threshold"} & set(config["tax"])
+    assert not {"turnover_threshold", "turnover_warn_at"} & set(config["tax"])
+    assert config["tax"]["gst_registered"] is False
     assert config["invoicing"]["number_prefix"] == "INV-"
 
 

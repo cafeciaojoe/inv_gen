@@ -5,7 +5,10 @@
 # ============================================================
 #
 # Syntax is TOML. The extension is .txt so macOS opens it in TextEdit;
-# the script reads the contents, not the extension.
+# the script reads the contents, not the extension. It lives in the
+# _Bookkeeping folder, beside bookkeeping.py. There are no path settings:
+# the ledgers, summary.csv, Invoices/, Expenses/ and BAS/ are all in the
+# financial year's folder, the one _Bookkeeping sits in.
 
 [business]
 trading_name = "Example Design Studio"
@@ -21,11 +24,16 @@ Australia"""
 
 
 [tax]
-# The date your GST registration took effect, as on the ATO's confirmation
-# (not the day you applied); ABN Lookup shows it too. Invoices dated on or
-# after it carry GST and are headed "Tax Invoice", and the BAS leaves out
-# anything before it. Leave it out while unregistered: a document headed
-# "tax invoice" while unregistered is a penalty offence.
+# The switch for GST on new invoices. true adds GST and heads them "Tax
+# Invoice"; false leaves it off and heads them "Invoice". A document headed
+# "tax invoice" while unregistered is a penalty offence. Invoices already
+# issued keep the GST they were issued with. Registration is required once
+# GST turnover reaches $75,000 over 12 months; the summary's last row shows
+# the last 12 months.
+gst_registered = false
+# The date your registration took effect, as on the ATO's confirmation (not
+# the day you applied); ABN Lookup shows it too. Needed while gst_registered
+# is true: invoices dated before it carry no GST, and the BAS starts from it.
 # gst_registered_from = 2026-08-03
 abn = "00 000 000 000"
 
@@ -79,13 +87,6 @@ payment_terms_days = 30
 show_fixed_price_hours = false
 show_week_rate_hours = true
 
-
-# Where the month folders of invoices, summary.csv and ledger.csv go, say a
-# folder per financial year. Without it they go in an "invoices" folder beside
-# the script. ~ works; the folder's parent must exist. Uncomment both lines:
-# a setting belongs to the [section] line above it.
-# [paths]
-# invoices = "~/Documents/Invoices"
 
 
 # One block per currency received. The invoice shows the block matching the

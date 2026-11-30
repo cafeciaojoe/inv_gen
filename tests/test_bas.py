@@ -35,8 +35,7 @@ def rates(monkeypatch):
 
 
 def registered(folder, day="2026-10-01"):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03",
-                f"gst_registered_from = {day}")
+    folder.register(day)
 
 
 def bas_run(folder, answer="commit", today=TODAY):
@@ -203,7 +202,7 @@ def test_the_period_starts_when_gst_took_effect(folder, capsys):
 def test_no_bas_while_unregistered(folder, capsys):
     capsys.readouterr()
     assert bas_run(folder) == EXIT_COMMITTED
-    assert "No BAS: config.txt has no gst_registered_from." in capsys.readouterr().out
+    assert "No BAS: gst_registered is false in config.txt." in capsys.readouterr().out
     assert book(folder, "report") == [] and not (folder.fy / "BAS").exists()
 
 

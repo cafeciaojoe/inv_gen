@@ -154,7 +154,7 @@ def test_not_registered_means_no_gst(invoices):
 
 
 def test_registered_domestic_and_export(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
+    folder.register()
     invoices = {i.number: i for i in batch_of(folder).invoices}
     dom = invoices["INV-0003"]
     assert dom.gst_treatment == "domestic"
@@ -165,7 +165,7 @@ def test_registered_domestic_and_export(folder):
 
 
 def test_gst_rounds_per_line(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
+    folder.register()
     inv = next(i for i in batch_of(folder).invoices if i.number == "INV-0002")
     # 10% of 45.00 and 67.50 is 4.50 and 6.75; of 600 it's 60.
     assert [l.gst for l in inv.lines] == [D("60.00"), D("4.50"), D("6.75")]

@@ -51,6 +51,12 @@ def folder(tmp_path):
             with open(code / name, "a") as f:
                 f.write(text)
 
+        def register(self, day="2026-08-03"):
+            """Turn GST on in config.txt, from `day`."""
+            self.edit("config.txt", "gst_registered = false", "gst_registered = true")
+            self.edit("config.txt", "# gst_registered_from = 2026-08-03",
+                      f"gst_registered_from = {day}")
+
         def load(self, today=TODAY):
             errors = []
             return bookkeeping.load_inputs(code, today, errors), errors

@@ -19,7 +19,7 @@ def render(folder):
 
 
 def register(folder):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
+    folder.register()
 
 
 def worklog(html):
@@ -212,7 +212,7 @@ def test_card_carries_the_explanatory_row(cards):
 
 
 def test_card_says_excluding_gst_once_registered(folder, cards):
-    folder.edit("config.txt", "# gst_registered_from = 2026-08-03", "gst_registered_from = 2026-08-03")
+    folder.register()
     html = cards()["Rate card_I.pdf"]
     assert "<td>AUD, excluding GST</td>" in html and "ABN 00 000 000 000" in html
 
