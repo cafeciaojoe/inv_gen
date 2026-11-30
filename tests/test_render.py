@@ -123,6 +123,18 @@ def test_work_log_shows_fixed_price_rows_without_their_hours(render):
     assert "Total hours" in log and '<td class="num">5</td>' in log
 
 
+def test_a_row_with_no_hours_of_its_own_shows_a_dash(folder, render):
+    # Hardware charged at cost: no time spent, so not "0".
+    folder.edit("config.txt", "show_fixed_price_hours = false", "show_fixed_price_hours = true")
+    folder.append("timesheet.txt", "| November 6, 2026 |  | Hardware: screws and straps | "
+                                   "Tool Wall | Fixed price | Hardware | 79.32 |\n")
+    log = worklog(render("INV-0005"))
+    row = log.split("Hardware: screws and straps", 1)[1].split("</tr>", 1)[0]
+    assert '<td class="num">–</td>' in row
+    assert '<td class="num">0</td>' not in log
+    assert '<td class="num">6</td>' in log  # rows with hours still show them
+
+
 def test_work_log_without_any_hours_shown_has_no_total(render):
     log = worklog(render("INV-0007"))
     assert log.count('<td class="num">fixed price</td>') == 2

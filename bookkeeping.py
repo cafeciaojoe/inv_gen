@@ -1717,10 +1717,12 @@ def invoice_context(inv: Invoice, config: Config, draft: bool) -> dict:
         "pay": config.payment[client.currency],
         "payment": {"note": config.payment_note},
         "terms_days": config.terms_days,
-        # Every row; one whose hours are hidden shows its billing type instead.
+        # Every row; one whose hours are hidden shows its billing type instead,
+        # and one with no hours of its own, a purchase or a payment, a dash.
         "work": [{"date": f"{e.date.day} {e.date:%b %Y}", "project": e.project,
                   "task": e.task,
-                  "hours": fmt_hours(e.hours) if inv.hours_shown(e) else e.billing}
+                  "hours": (("–" if e.hours == 0 else fmt_hours(e.hours))
+                            if inv.hours_shown(e) else e.billing)}
                  for e in inv.work_log],
     }
 
