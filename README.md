@@ -12,6 +12,34 @@ Two jobs, one script, run on your Mac from the folder for the financial year:
 Nothing is kept until you've read the drafts and typed `commit`. If anything in your
 data looks wrong, it refuses and says exactly which row to fix in Notion.
 
+## Quickstart
+
+Once it's set up (see the sections after this one):
+
+**Invoices, any day after a month ends**
+1. In Notion, copy the month's unbilled timesheet rows and paste them over everything
+   in `_Bookkeeping/timesheet.txt`.
+2. Close `summary.csv` if it's open, then double-click `Make invoices.command`.
+3. Read the drafts that open in Finder and the list in Terminal.
+4. Type `commit`. Send the PDFs from `Invoices/`, and mark the rows billed in Notion.
+
+**When a client pays**
+1. Open `summary.csv` in a CSV editor and type the date in that invoice's `PAID ON`
+   cell, as `2026-11-12`. Once its GST, tax and super are moved, write `done` in
+   `SET ASIDE`. Save and close.
+2. It's recorded at your next invoices commit. To record it now, run Make invoices
+   with no rows in the timesheet and type `commit`.
+
+**The BAS, once a quarter has ended**
+1. Save the quarter's receipts in `Expenses/` and paste your expenses from Notion into
+   `_Bookkeeping/expenses.txt`.
+2. Double-click `Do BAS.command`, read the figures and the draft report, and type
+   `commit`.
+3. Type G1, 1A and 1B from the report in `BAS/` into the ATO's online form.
+
+If a run refuses, it says what to fix. Fix it in Notion, paste again, and press `r`
+to run again.
+
 ## Setting up a Mac (once)
 
 1. Install [Homebrew](https://brew.sh) if it isn't there yet.
@@ -194,30 +222,44 @@ its work is dated after that date.
 ## summary.csv
 
 `summary.csv` is your overview, all in AUD, rebuilt from `invoices_ledger.csv` on
-every invoices commit. Each invoice is a row, grouped by the month it covers, with:
+every invoices commit. Each invoice is a row, grouped by the month it covers. It
+starts with the `invoice no.` and its `date` (the full date on the invoice), then
+the money:
 
-- its hours, and its amount before GST split into hourly, daily, week rate and
-  fixed price, then the `invoice total`;
+- its `invoice total`, GST included: the figure on the invoice, and what you'll
+  see arrive on your bank statement (for an AUD invoice);
+- `PAID ON`, beside it, which you type in (see below);
 - its `GST`, all of which goes to the ATO with your BAS;
-- `tax set aside` and `super`: what to move out of it once paid, worked out from
-  the invoice total at the shares set by `tax_set_aside` and `super_rate` under
-  `[tax]` in `config.txt`;
-- `salary`: what's left for your spending account once it's paid, the invoice
-  total less tax and super. The GST paid on top goes to the ATO, so it's left
-  out too;
-- and at the far right, in capitals, the two columns you type in:
-  - `PAID ON`, the day the client paid, as `2026-11-12`;
-  - `SET ASIDE`, a note about moving its GST, tax and super: anything you like,
-    such as `super not paid yet`, and `done` once it's all moved.
+- `tax` and `super`: what to move out of it once paid, worked out from the amount
+  before GST at the shares set by `tax_set_aside` and `super_rate` under `[tax]`
+  in `config.txt`;
+- `salary`: what's left for your spending account once it's paid: the amount
+  before GST, less tax and super. The GST goes to the ATO, so it's left out;
+- `SET ASIDE`, which you type in too.
+
+Then the work: its `hours`, and its amount before GST split into hourly, daily, week
+rate and fixed price. What you type is matched to its invoice by `invoice no.`. A
+month's Total row has a dash where it has no single value; a dash is read as empty,
+so you can type one anywhere you like.
+
+The two columns you type in are in capitals:
+
+- `PAID ON`, the day the client paid, as `2026-11-12`;
+- `SET ASIDE`, a note about moving its GST, tax and super: anything you like, such
+  as `super not paid yet`, and `done` once it's all moved.
 
 Because each invoice has its own figures, a late payment can be handled on its own
 when it arrives. Each month ends with a Total row adding up the same columns, then a
-blank line. At the bottom are the financial year to date and the last 12 months, by
-invoice date, which is what GST registration is measured on. The last 12 months
-reach back into last year's ledger when last year's folder is beside this one;
-otherwise the row says it's this year's only. The summary is for reading: the totals
-share columns with the invoices, so adding up a whole column in an editor counts them
-twice.
+blank line. At the bottom are two more rows:
+
+- `FY26-27`, the financial year to date, in the same columns;
+- `Last 12 months`, your invoices of the 12 months up to the run, by invoice date,
+  before GST: the GST turnover registration is measured on, under `invoice total`.
+  It reaches back into last year's ledger when last year's folder is beside this
+  one; otherwise it can only count this year's.
+
+The summary is for reading: the totals share columns with the invoices, so adding up
+a whole column in an editor counts them twice.
 
 **Typing in it.** Open `summary.csv` in an editor that saves CSV as it is, such as
 Modern CSV, rather than Numbers: Numbers saves a separate `.numbers` file and leaves

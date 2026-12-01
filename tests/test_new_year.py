@@ -69,12 +69,12 @@ def test_carried_invoices_are_listed_but_left_out_of_the_years_total(folder):
     last_year(folder)
     commit_run(folder)
     rows = summary_table(folder)
-    assert (rows[0]["month"], rows[0]["invoice"], rows[0]["invoice total"],
+    assert (rows[0]["month"], rows[0]["invoice no."], rows[0]["invoice total"],
             rows[0]["SET ASIDE"]) == ("2026-05", "OLD-08", "920.00", "chased 30 June")
     assert rows[-2]["invoice total"] == "14302.50"
     # The last 12 months count last year's originals, from its own ledger:
     # OLD-07, paid, and OLD-08, carried, are 190.00 and 920.00.
-    assert rows[-1]["month"] == "Last 12 months to 2027-01-11 (GST turnover)"
+    assert rows[-1]["month"] == "Last 12 months"
     assert rows[-1]["invoice total"] == "15412.50"
 
 
@@ -84,7 +84,7 @@ def test_a_carried_invoice_is_paid_in_the_new_year(folder):
     type_in(folder, {"OLD-08": "2026-07-15"})
     assert commit_run(folder, today=date(2027, 2, 2)) == EXIT_COMMITTED
     assert ledger(folder)[-1]["row_type"] == "payment"
-    assert {r["invoice"]: r for r in summary_table(folder)}["OLD-08"]["PAID ON"] == "2026-07-15"
+    assert {r["invoice no."]: r for r in summary_table(folder)}["OLD-08"]["PAID ON"] == "2026-07-15"
 
 
 def test_nothing_is_carried_once_the_year_has_a_ledger(folder):

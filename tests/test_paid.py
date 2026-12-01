@@ -28,7 +28,7 @@ def type_in(folder, marks, column="PAID ON", *, extra_rows=(), encoding="utf-8")
     header = [h.casefold() for h in rows[0]]
     col = header.index(column.casefold())
     for row in rows[1:]:
-        key = row[2] or row[1] if len(row) > 2 else None
+        key = (row[2] if row[2] not in ("", "-") else row[1]) if len(row) > 2 else None
         if key in marks:
             row[col] = marks[key]
     for extra in extra_rows:
@@ -41,7 +41,7 @@ def type_in(folder, marks, column="PAID ON", *, extra_rows=(), encoding="utf-8")
 
 
 def by_invoice(folder):
-    return {r["invoice"]: r for r in summary_table(folder) if r["invoice"]}
+    return {r["invoice no."]: r for r in summary_table(folder) if r["invoice no."] != "-"}
 
 
 def marks_in_ledger(folder):
@@ -67,10 +67,11 @@ def test_typed_values_become_ledger_rows_on_commit(folder):
     assert rows["INV-0002"]["PAID ON"] == ""
 
 
-def test_the_typed_columns_are_last_and_in_capitals(folder):
+def test_the_typed_columns_are_in_capitals_by_what_they_belong_to(folder):
     committed(folder)
     header = next(csv.reader(open(folder.fy / "summary.csv")))
-    assert header[-3:] == ["salary", "PAID ON", "SET ASIDE"]
+    assert header[header.index("invoice total") + 1] == "PAID ON"
+    assert header[header.index("salary") + 1] == "SET ASIDE"
 
 
 def test_the_preview_lists_what_will_be_recorded(folder, capsys):
@@ -136,6 +137,15 @@ def test_dates_and_notes_in_an_older_summary_move_into_the_ledger(folder):
                                        ("set_aside", "INV-0001", "done")]
 
 
+def test_the_dashes_on_total_rows_read_as_nothing(folder):
+    committed(folder)
+    inputs, errors = folder.check(NEXT_MONTH)
+    assert errors == [] and inputs.changes == ()
+    type_in(folder, {"INV-0001": "-"})  # a dash typed on an invoice row too
+    inputs, errors = folder.check(NEXT_MONTH)
+    assert errors == [] and inputs.changes == ()
+
+
 def test_a_summary_from_before_the_columns_reads_as_nothing_typed(folder):
     (folder.fy / "summary.csv").write_text("month,client,invoice\n")
     inputs, errors = folder.check()
@@ -170,7 +180,7 @@ def test_a_paid_on_date_on_a_total_row_is_refused(folder):
 
 def test_a_paid_on_date_for_an_unknown_invoice_is_refused(folder):
     committed(folder)
-    type_in(folder, {}, extra_rows=[{"invoice": "INV-0099", "PAID ON": "2027-01-20"}])
+    type_in(folder, {}, extra_rows=[{"invoice no.": "INV-0099", "PAID ON": "2027-01-20"}])
     _, errors = folder.check(NEXT_MONTH)
     assert errors == ["summary.csv — paid on 2027-01-20 for INV-0099, which isn't in "
                       "invoices_ledger.csv. Check the invoice number."]
@@ -179,7 +189,7 @@ def test_a_paid_on_date_for_an_unknown_invoice_is_refused(folder):
 def test_an_invoice_paid_twice_is_refused(folder):
     committed(folder)
     type_in(folder, {"INV-0001": "2027-01-20"},
-            extra_rows=[{"invoice": "INV-0001", "PAID ON": "2027-01-21"}])
+            extra_rows=[{"invoice no.": "INV-0001", "PAID ON": "2027-01-21"}])
     _, errors = folder.check(NEXT_MONTH)
     assert len(errors) == 1 and "INV-0001 has a paid on date twice" in errors[0]
 
@@ -202,15 +212,17 @@ def test_gst_is_shown_and_owed_includes_it(folder):
     assert rows["INV-0001"]["GST"] == "39.00"
     assert rows["INV-0004"]["GST"] == ""  # Fjordlight is abroad: GST-free
     # Tax and super come from the amount before GST.
-    assert (rows["INV-0001"]["tax set aside"], rows["INV-0001"]["super"]) == ("117.00", "39.00")
+    # The invoice total includes GST, as on the invoice and the bank statement.
+    assert rows["INV-0001"]["invoice total"] == "429.00"
+    assert (rows["INV-0001"]["tax"], rows["INV-0001"]["super"]) == ("117.00", "39.00")
     # Salary leaves out the GST as well as tax and super:
     # of the 429.00 paid, 39.00 is GST, so 429.00 - 39.00 - 117.00 - 39.00.
     assert rows["INV-0001"]["salary"] == "234.00"
     # The month's Total row adds up the same columns.
     september = next(r for r in summary_table(folder)
                      if r["month"] == "2026-09" and r["client"] == "Total")
-    assert (september["invoice total"], september["GST"], september["tax set aside"],
-            september["super"]) == ("1102.50", "110.25", "330.75", "110.25")
+    assert (september["invoice total"], september["GST"], september["tax"],
+            september["super"]) == ("1212.75", "110.25", "330.75", "110.25")
 
 
 @pytest.mark.parametrize("line", ["tax_set_aside = 1.2", "tax_set_aside = -0.1"])
@@ -279,7 +291,7 @@ def test_a_set_aside_note_on_a_total_row_is_refused(folder):
 
 def test_a_set_aside_note_for_an_unknown_invoice_is_refused(folder):
     committed(folder)
-    type_in(folder, {}, extra_rows=[{"invoice": "INV-0099", "SET ASIDE": "done"}])
+    type_in(folder, {}, extra_rows=[{"invoice no.": "INV-0099", "SET ASIDE": "done"}])
     _, errors = folder.check(NEXT_MONTH)
     assert errors == ["summary.csv — a set aside note for INV-0099, which isn't in "
                       "invoices_ledger.csv. Check the invoice number."]

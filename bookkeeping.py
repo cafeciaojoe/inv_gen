@@ -1001,6 +1001,8 @@ def last_years_invoices(config: Config) -> tuple[LedgerCharge, ...] | None:
 PAID_ON = "paid on"
 SET_ASIDE = "set aside"  # free text; a note starting "done" means all moved
 NOT_PAID = "not paid"  # typed as PAID ON to take back a paid date
+INVOICE_NO = "invoice no."  # the column the typed values are matched by
+NOTHING = "-"  # written where a Total row has no value; read as empty
 
 
 @dataclass(frozen=True)
@@ -1036,18 +1038,26 @@ def load_marks(path: Path, errors: list[str]
     columns = {name: header.index(name) for name in (PAID_ON, SET_ASIDE) if name in header}
     if not columns:
         return {}, {}, raw
-    if "invoice" not in header:
-        errors.append('summary.csv — the "invoice" column is missing, so what you typed '
-                      "can't be matched to invoices. Put the header row back.")
+    # "invoice" is the name in summaries from before "invoice no.".
+    named = [name for name in (INVOICE_NO, "invoice") if name in header]
+    if not named:
+        errors.append(f'summary.csv — the "{INVOICE_NO}" column is missing, so what you '
+                      "typed can't be matched to invoices. Put the header row back.")
         return {}, {}, raw
-    at = header.index("invoice")
+    at = header.index(named[0])
+
+    def cell(cells: list[str], col: int) -> str:
+        """A cell's text; a lone dash, as on the Total rows, is nothing."""
+        value = cells[col].strip() if col < len(cells) else ""
+        return "" if value == NOTHING else value
+
     paid: dict[str, date | None] = {}
     notes: dict[str, str] = {}
     for cells in reader:
         line = reader.line_num
-        number = cells[at].strip() if at < len(cells) else ""
+        number = cell(cells, at)
         for name, col in columns.items():
-            value = cells[col].strip() if col < len(cells) else ""
+            value = cell(cells, col)
             if not value:
                 continue
             if not number:
@@ -2141,7 +2151,7 @@ class SummaryInvoice:
     month: str  # the month it covers
     client: str
     number: str
-    invoiced: str  # the month it was issued
+    issued: str  # the invoice's date, as YYYY-MM-DD
     paid_on: date | None
     hours: Decimal
     by_type: dict[str, Decimal]
@@ -2156,18 +2166,23 @@ def summary_rows(ledger: Ledger, config: Config,
     """summary.csv: every invoice, grouped by the month it covers, all in AUD.
 
     It is for reading, not for sums, and is built from the ledger alone. Each
-    invoice row has its hours (every hour on it, charged or not); its amount
-    ex GST split by billing type, and its invoice total; its GST; what to put
-    aside from it for tax and for super, at the shares set in config.txt, so
-    a late payment can be dealt with on its own; the salary, what's left for
-    the spending account: the invoice total less tax and super, since the GST
-    paid on top of it is the ATO's. Last, at the far right, the two columns
-    typed in by hand, PAID ON and SET ASIDE, as the ledger now records them.
+    invoice row has its invoice no. and date, as on the invoice, for
+    bookkeeping. Then the money: its invoice total, GST included, as on the
+    invoice and the bank statement; PAID ON, typed in by hand; its GST; what
+    to put aside from it for tax and for super, at the shares set in
+    config.txt of the amount before GST, so a late payment can be dealt with
+    on its own; the salary, what's left for the spending account: the amount
+    before GST less tax and super, since the GST is the ATO's; and SET ASIDE,
+    typed in by hand. Both typed columns show what the ledger now records.
+    Then the work: its hours (every hour on it, charged or not), and its
+    amount before GST by billing type. A month's Total row has a dash where
+    it has no single value: invoice no., date, PAID ON and SET ASIDE.
     Each month ends with a Total row adding up the same columns, then a blank
-    row. Then the financial year to date, in the same columns, and last the
-    invoices of the 12 months up to the run's invoice date, by invoice date,
-    which is what GST registration is measured on. Those can reach back
-    into last year, so `last_year` is last year's ledger, when it's to hand.
+    row. Then the financial year to date, "FY26-27", in the same columns, and
+    last "Last 12 months": the invoices of the 12 months up to the run's
+    invoice date, by invoice date, before GST, the GST turnover registration
+    is measured on. Those can reach back into last year, so `last_year` is
+    last year's ledger, when it's to hand.
     """
     end = config.invoice_date
     hours: dict[str, Decimal] = {}
@@ -2186,7 +2201,7 @@ def summary_rows(ledger: Ledger, config: Config,
         total = sum((c.amount_aud for c in cs), Decimal(0))
         invoices.append(SummaryInvoice(
             month=cs[0].period or f"{cs[0].invoice_date:%Y-%m}",  # an opening row may lack one
-            client=cs[0].client, number=number, invoiced=f"{cs[0].invoice_date:%Y-%m}",
+            client=cs[0].client, number=number, issued=cs[0].invoice_date.isoformat(),
             paid_on=ledger.paid.get(number), hours=hours.get(number, Decimal(0)),
             by_type=by_type,
             total=total, gst=sum((c.gst_aud for c in cs), Decimal(0)),
@@ -2206,44 +2221,51 @@ def summary_rows(ledger: Ledger, config: Config,
                 types[unit] = types.get(unit, Decimal(0)) + amount
         return types
 
-    def figures(group: list[SummaryInvoice]) -> list[str]:
-        """Hours, amount by billing type, invoice total, GST, tax and super, added up."""
+    def total(group: list[SummaryInvoice]) -> str:
+        """The invoice total with GST, as on the invoice and the bank statement."""
+        return f"{add(i.total + i.gst for i in group):.2f}"
+
+    def shares(group: list[SummaryInvoice]) -> list[str]:
+        """GST, tax, super and salary, added up: where the invoice's money goes."""
+        return [money(add(i.gst for i in group)), money(add(i.tax for i in group)),
+                money(add(i.to_super for i in group)),
+                money(add(i.total - i.tax - i.to_super for i in group))]
+
+    def work(group: list[SummaryInvoice]) -> list[str]:
+        """Hours, and the amount before GST by billing type, added up."""
         types = by_type_of(group)
         return [fmt_hours(add(i.hours for i in group)),
-                *(money(types.get(unit)) for unit, _ in SUMMARY_TYPES),
-                f"{add(i.total for i in group):.2f}", money(add(i.gst for i in group)),
-                money(add(i.tax for i in group)), money(add(i.to_super for i in group))]
-
-    def salary(group: list[SummaryInvoice]) -> str:
-        return money(add(i.total - i.tax - i.to_super for i in group))
+                *(money(types.get(unit)) for unit, _ in SUMMARY_TYPES)]
 
     names = [name for _, name in SUMMARY_TYPES]
-    header = ["month", "client", "invoice", "invoiced", "hours", *names,
-              "invoice total", "GST", "tax set aside", "super", "salary",
-              PAID_ON.upper(), SET_ASIDE.upper()]
+    # Which invoice, then the money: the total, PAID ON beside it to match
+    # against the bank statement, where the money goes, and SET ASIDE after
+    # that. Then the work.
+    header = ["month", "client", INVOICE_NO, "date", "invoice total", PAID_ON.upper(), "GST",
+              "tax", "super", "salary", SET_ASIDE.upper(), "hours", *names]
     out = [header]
     for month in sorted({i.month for i in invoices}):
         group = [i for i in invoices if i.month == month]
-        out += [[month, i.client, i.number, i.invoiced,
-                 *figures([i]), salary([i]), i.paid_on.isoformat() if i.paid_on else "",
-                 ledger.notes.get(i.number, "")]
+        out += [[month, i.client, i.number, i.issued, total([i]),
+                 i.paid_on.isoformat() if i.paid_on else "", *shares([i]),
+                 ledger.notes.get(i.number, ""), *work([i])]
                 for i in group]
-        out.append([month, "Total", "", "", *figures(group), salary(group), "", ""])
+        # A dash where a month has no single value, so the row reads as a total.
+        out.append([month, "Total", NOTHING, NOTHING, total(group), NOTHING, *shares(group),
+                    NOTHING, *work(group)])
         out.append([])
 
     fy = financial_year_start(end)
     this_year = [i for i in invoices if f"{fy:%Y-%m}" <= i.month <= f"{end:%Y-%m}"]
-    label = f"Financial year {fy.year}–{(fy.year + 1) % 100:02d} to date"
-    out.append([label, "", "", "", *figures(this_year), salary(this_year), "", ""])
+    out.append([f"FY{fy.year % 100:02d}-{(fy.year + 1) % 100:02d}", "", "", "",
+                total(this_year), "", *shares(this_year), "", *work(this_year)])
     # Carried invoices are left out: last year's own copies are in `last_year`.
     start = year_before(end)
     window = sum((c.amount_aud for c in (*(c for c in ledger.charges if not c.carried),
                                           *(last_year or ()))
                   if start < c.invoice_date <= end), Decimal(0))
     rolling = [""] * len(header)
-    rolling[0] = f"Last 12 months to {end.isoformat()} (GST turnover)"
-    if last_year is None:
-        rolling[0] += " — this year's ledger only"
+    rolling[0] = "Last 12 months"
     rolling[header.index("invoice total")] = f"{window:.2f}"
     out.append(rolling)
     return out
